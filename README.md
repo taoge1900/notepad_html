@@ -104,7 +104,7 @@ cargo run
 
 # Optimized release build (the intended way to use it)
 cargo build --release
-# → target/release/notepad5.exe   (≈8 MB)
+# → target/release/notepad_html.exe   (≈8 MB)
 ```
 
 The release profile uses `opt-level = 3`, fat LTO, single codegen unit, symbol
@@ -113,7 +113,7 @@ stripping, and `panic = abort` for a small, fast binary.
 ### Opening a file from the command line
 
 ```sh
-notepad5 path/to/notes.html
+notepad_html path/to/notes.html
 ```
 
 ## How it works
