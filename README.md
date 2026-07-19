@@ -1,8 +1,8 @@
-# notepad5
+# notepad_html
 
 A small, fast, **GPU-accelerated WYSIWYG notes editor** that saves in **HTML**.
 
-notepad5 is built to keep the no-frills ease of a plain notepad while letting
+notepad_html is built to keep the no-frills ease of a plain notepad while letting
 you write **beautiful, richly formatted notes** — bold, italic, colors,
 highlights, headings, lists, quotes, dividers — and have them open identically
 in any web browser. Notes are stored as a single self-contained `.html` file,
@@ -13,7 +13,7 @@ left sidebar lists every note inside, with **automatic saving** and automatic
 filenames derived from each note's title.
 
 ```
- ┌─ notepad5 ──────────────────────────────────────────────────────────────┐
+ ┌─ notepad_html ──────────────────────────────────────────────────────────┐
  │ ☰ │ ↶ ↷ │ B I U S̶ │ A  H │ 15 │ P  •  1.  — │                  ⋯ │
  ├──────────────┬───────────────────────────────────────────────────────────┤
  │ My Notes     │                                                           │
@@ -31,7 +31,7 @@ filenames derived from each note's title.
 ## Why
 
 Plain-text notepads are fast but visually flat. Full word processors are heavy
-and store notes in proprietary formats. notepad5 sits in between: a tiny native
+and store notes in proprietary formats. notepad_html sits in between: a tiny native
 binary (≈8 MB, no runtime, no installer) that renders rich text on the GPU and
 persists it as clean, portable HTML.
 
@@ -96,7 +96,7 @@ at the caret).
 
 ## Building
 
-notepad5 is pure Rust. You need Rust 1.80 or newer.
+notepad_html is pure Rust. You need Rust 1.80 or newer.
 
 ```sh
 # Debug build + run
