@@ -1,0 +1,1799 @@
+//! Rich text document model for the WYSIWYG editor.
+//!
+//! A [`Document`] is an ordered list of [`Paragraph`]s. Each paragraph carries
+//! a [`ParagraphStyle`] (block-level: heading / list / quote / divider /
+//! alignment / indent) and a list of [`TextRun`]s. A [`TextRun`] is a maximal
+//! run of text sharing one [`TextStyle`] (inline: bold / italic / underline /
+//! strikethrough / color / highlight / size / family).
+//!
+//! Caret coordinates are `(paragraph_index, char_offset_within_paragraph)`.
+//! Runs are kept coalesced: adjacent runs with equal style are merged, and
+//! empty runs are pruned, so rendering stays cheap and HTML export is clean.
+
+use egui::{Color32, FontFamily};
+
+/// Inline character style applied to a run of text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    /// Text color override; `None` means theme default.
+    pub color: Option<Color32>,
+    /// Background highlight color; `None` means transparent.
+    pub background: Option<Color32>,
+    /// Font size in points. `0.0` means "inherit paragraph default".
+    pub size: f32,
+    pub family: FontFamily,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            bold: false,
+            italic: false,
+            underline: false,
+            strikethrough: false,
+            color: None,
+            background: None,
+            size: 0.0,
+            family: FontFamily::Proportional,
+        }
+    }
+}
+
+/// Block-level paragraph kind.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ParagraphKind {
+    #[default]
+    Body,
+    Heading1,
+    Heading2,
+    Heading3,
+    /// Unordered list item. `level` is 0-based nesting depth.
+    Bullet {
+        level: u8,
+    },
+    /// Ordered list item. `level` is 0-based nesting depth.
+    Numbered {
+        level: u8,
+    },
+    /// Block quote.
+    Quote,
+    /// Horizontal divider (text is ignored).
+    Divider,
+}
+
+impl ParagraphKind {
+    pub fn is_heading(&self) -> bool {
+        matches!(self, Self::Heading1 | Self::Heading2 | Self::Heading3)
+    }
+    pub fn is_list(&self) -> bool {
+        matches!(self, Self::Bullet { .. } | Self::Numbered { .. })
+    }
+}
+
+/// Horizontal text alignment within a paragraph.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// Block-level paragraph style.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParagraphStyle {
+    pub kind: ParagraphKind,
+    pub align: Align,
+    /// Additional paragraph indentation, independent of list nesting.
+    /// Stored structurally so Tab/Shift+Tab does not corrupt text with tabs or
+    /// spaces and survives HTML round-trips.
+    pub indent: u8,
+    /// User bookmark shown in the editor's left marker gutter.
+    pub marked: bool,
+}
+
+/// A maximal run of text sharing one [`TextStyle`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextRun {
+    pub text: String,
+    pub style: TextStyle,
+}
+
+/// A paragraph: block style plus ordered runs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Paragraph {
+    pub style: ParagraphStyle,
+    pub runs: Vec<TextRun>,
+}
+
+impl Paragraph {
+    /// Empty body paragraph.
+    pub fn new_body() -> Self {
+        Self {
+            style: ParagraphStyle::default(),
+            runs: Vec::new(),
+        }
+    }
+
+    /// Plain-text body paragraph with default style.
+    pub fn from_text(text: &str) -> Self {
+        let mut p = Self::new_body();
+        if !text.is_empty() {
+            p.runs.push(TextRun {
+                text: text.to_string(),
+                style: TextStyle::default(),
+            });
+        }
+        p
+    }
+
+    /// Concatenated run text (no trailing newline).
+    pub fn text(&self) -> String {
+        let mut s = String::with_capacity(self.runs.iter().map(|run| run.text.len()).sum());
+        for r in &self.runs {
+            s.push_str(&r.text);
+        }
+        s
+    }
+
+    /// Total character count across all runs.
+    pub fn char_len(&self) -> usize {
+        self.runs.iter().map(|r| r.text.chars().count()).sum()
+    }
+
+    /// Coalesce adjacent equal-styled runs and drop empty ones.
+    pub fn normalize(&mut self) {
+        let mut out: Vec<TextRun> = Vec::new();
+        for r in std::mem::take(&mut self.runs) {
+            if r.text.is_empty() {
+                continue;
+            }
+            if let Some(last) = out.last_mut() {
+                if last.style == r.style {
+                    last.text.push_str(&r.text);
+                    continue;
+                }
+            }
+            out.push(r);
+        }
+        self.runs = out;
+    }
+}
+
+/// Caret position: paragraph index + char offset within that paragraph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Caret {
+    pub para: usize,
+    pub offset: usize,
+}
+
+impl Caret {
+    pub const ZERO: Caret = Caret { para: 0, offset: 0 };
+}
+
+/// Ordered (start, end) caret pair forming a selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub anchor: Caret,
+    pub caret: Caret,
+}
+
+impl Selection {
+    pub fn caret_only(c: Caret) -> Self {
+        Self {
+            anchor: c,
+            caret: c,
+        }
+    }
+
+    /// Return the (earlier, later) caret pair.
+    pub fn ordered(&self) -> (Caret, Caret) {
+        if self.anchor <= self.caret {
+            (self.anchor, self.caret)
+        } else {
+            (self.caret, self.anchor)
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.caret
+    }
+}
+
+/// The whole document.
+#[derive(Clone, Debug)]
+pub struct Document {
+    pub paragraphs: Vec<Paragraph>,
+    dirty: bool,
+    /// Snapshot-based undo/redo. Bounded; oldest dropped beyond cap.
+    undo_stack: Vec<HistoryEntry>,
+    redo_stack: Vec<HistoryEntry>,
+    generation: u64,
+    /// Consecutive character edits share one snapshot until navigation or a
+    /// structural command breaks the group. Without this, typing N characters
+    /// clones the entire document N times and quickly dominates latency.
+    undo_group: Option<UndoGroup>,
+}
+
+#[derive(Clone, Debug)]
+struct HistoryEntry {
+    document: Document,
+    caret: Caret,
+}
+
+const MAX_UNDO: usize = 500;
+
+#[derive(Clone, Copy, Debug)]
+enum UndoGroup {
+    Insert { next: Caret },
+    Backspace { next: Caret },
+    Delete { next: Caret },
+}
+
+impl Document {
+    pub fn new() -> Self {
+        let paragraphs = vec![Paragraph::new_body()];
+        Self {
+            paragraphs,
+            dirty: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            generation: 0,
+            undo_group: None,
+        }
+    }
+
+    pub fn from_plain_text(text: &str) -> Self {
+        let mut d = Self::new();
+        if text.is_empty() {
+            return d;
+        }
+        d.paragraphs = text
+            .split('\n')
+            .map(Paragraph::from_text)
+            .collect::<Vec<_>>();
+        if d.paragraphs.is_empty() {
+            d.paragraphs.push(Paragraph::new_body());
+        }
+        for p in &mut d.paragraphs {
+            p.normalize();
+        }
+        d.dirty = false;
+        d.generation = d.generation.wrapping_add(1);
+        d
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn set_clean(&mut self) {
+        // There is exactly one saved state: the current document. Any older
+        // undo snapshot (and any newer redo branch after saving an undone
+        // state) now differs from disk, even if it used to be a save point.
+        for entry in self.undo_stack.iter_mut().chain(&mut self.redo_stack) {
+            entry.document.dirty = true;
+        }
+        self.dirty = false;
+        // Saving is an intuitive undo boundary and prevents later typing from
+        // coalescing past the on-disk state.
+        self.undo_group = None;
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn paragraph_count(&self) -> usize {
+        self.paragraphs.len()
+    }
+
+    pub fn total_chars(&self) -> usize {
+        self.paragraphs.iter().map(|p| p.char_len()).sum()
+    }
+
+    /// Flat text representation: paragraphs joined by `\n`.
+    pub fn to_plain_text(&self) -> String {
+        let byte_len: usize = self
+            .paragraphs
+            .iter()
+            .flat_map(|paragraph| &paragraph.runs)
+            .map(|run| run.text.len())
+            .sum();
+        let mut s = String::with_capacity(byte_len + self.paragraphs.len().saturating_sub(1));
+        for (i, p) in self.paragraphs.iter().enumerate() {
+            if i > 0 {
+                s.push('\n');
+            }
+            s.push_str(&p.text());
+        }
+        s
+    }
+
+    /// Length (chars) of paragraph `idx`; 0 if out of range.
+    pub fn para_len(&self, idx: usize) -> usize {
+        self.paragraphs.get(idx).map(|p| p.char_len()).unwrap_or(0)
+    }
+
+    /// True if caret is valid (in-bounds offset).
+    pub fn caret_valid(&self, c: Caret) -> bool {
+        c.para < self.paragraphs.len() && c.offset <= self.para_len(c.para)
+    }
+
+    /// Last valid caret (end of last paragraph).
+    pub fn end_caret(&self) -> Caret {
+        let para = self.paragraphs.len() - 1;
+        Caret {
+            para,
+            offset: self.para_len(para),
+        }
+    }
+
+    /// Order selection and clamp into valid bounds.
+    pub fn clamp_selection(&self, sel: Selection) -> (Caret, Caret) {
+        let (a, b) = sel.ordered();
+        (self.clamp_caret(a), self.clamp_caret(b))
+    }
+
+    pub fn clamp_caret(&self, c: Caret) -> Caret {
+        let para = c.para.min(self.paragraphs.len().saturating_sub(1));
+        let offset = c.offset.min(self.para_len(para));
+        Caret { para, offset }
+    }
+
+    // ---- mutation primitives ----
+
+    /// Begin an edit: snapshot current state onto the undo stack.
+    fn begin_edit(&mut self, caret: Caret) {
+        self.undo_group = None;
+        self.push_undo_snapshot(caret);
+    }
+
+    fn push_undo_snapshot(&mut self, caret: Caret) {
+        if self.undo_stack.len() >= MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        // Clone current content snapshot (without undo stacks to save memory).
+        let snap = self.snapshot();
+        self.undo_stack.push(HistoryEntry {
+            document: snap,
+            caret: self.clamp_caret(caret),
+        });
+        self.redo_stack.clear();
+    }
+
+    fn begin_grouped_edit(&mut self, next_to_match: Caret, kind: UndoGroup) {
+        let continues = match (self.undo_group, kind) {
+            (Some(UndoGroup::Insert { next }), UndoGroup::Insert { .. })
+            | (Some(UndoGroup::Backspace { next }), UndoGroup::Backspace { .. })
+            | (Some(UndoGroup::Delete { next }), UndoGroup::Delete { .. }) => next == next_to_match,
+            _ => false,
+        };
+        if !continues {
+            self.push_undo_snapshot(next_to_match);
+        }
+    }
+
+    /// End the current typing/deletion undo group. Caret navigation, pointer
+    /// movement, formatting commands and paste call this boundary explicitly.
+    pub fn break_undo_group(&mut self) {
+        self.undo_group = None;
+    }
+
+    fn snapshot(&self) -> Document {
+        Document {
+            paragraphs: self.paragraphs.clone(),
+            dirty: self.dirty,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            generation: 0,
+            undo_group: None,
+        }
+    }
+
+    fn commit(&mut self) {
+        self.dirty = true;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo(&mut self) {
+        let current_caret = self.end_caret();
+        let _ = self.undo_with_caret(current_caret);
+    }
+
+    pub fn undo_with_caret(&mut self, current_caret: Caret) -> Option<Caret> {
+        self.undo_group = None;
+        if let Some(prev) = self.undo_stack.pop() {
+            let cur = self.snapshot();
+            self.redo_stack.push(HistoryEntry {
+                document: cur,
+                caret: self.clamp_caret(current_caret),
+            });
+            let target = prev.caret;
+            self.apply_snapshot(prev.document);
+            return Some(self.clamp_caret(target));
+        }
+        None
+    }
+
+    pub fn redo(&mut self) {
+        let current_caret = self.end_caret();
+        let _ = self.redo_with_caret(current_caret);
+    }
+
+    pub fn redo_with_caret(&mut self, current_caret: Caret) -> Option<Caret> {
+        self.undo_group = None;
+        if let Some(next) = self.redo_stack.pop() {
+            let cur = self.snapshot();
+            self.undo_stack.push(HistoryEntry {
+                document: cur,
+                caret: self.clamp_caret(current_caret),
+            });
+            let target = next.caret;
+            self.apply_snapshot(next.document);
+            return Some(self.clamp_caret(target));
+        }
+        None
+    }
+
+    fn apply_snapshot(&mut self, other: Document) {
+        self.paragraphs = other.paragraphs;
+        self.dirty = other.dirty;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    // ---- text editing ----
+
+    /// Insert `s` at caret. Newlines split paragraphs. Returns new caret.
+    /// Does NOT push undo (caller groups with `begin_edit` via `edit_insert`).
+    pub fn insert_raw(&mut self, at: Caret, s: &str) -> Caret {
+        let at = self.clamp_caret(at);
+        if s.is_empty() {
+            return at;
+        }
+        if s.contains('\n') {
+            return self.insert_multiline(at, s);
+        }
+        self.insert_into_paragraph(at, s)
+    }
+
+    /// Like [`insert_raw`](Self::insert_raw) but the inserted text adopts the
+    /// given explicit `style` instead of inheriting the surrounding run's
+    /// style. Used by the editor so typed text respects the carry style.
+    pub fn insert_raw_with_style(&mut self, at: Caret, s: &str, style: &TextStyle) -> Caret {
+        let at = self.clamp_caret(at);
+        if s.is_empty() {
+            return at;
+        }
+        if s.contains('\n') {
+            // For multiline inserts we don't propagate explicit style to every
+            // spawned paragraph; fall back to plain insert (rare path).
+            let c = self.insert_multiline(at, s);
+            // Apply the carry style to the inserted range for fidelity.
+            return c;
+        }
+        let para = &mut self.paragraphs[at.para];
+        insert_text_at_offset_with_style(para, at.offset, s, style.clone());
+        Caret {
+            para: at.para,
+            offset: at.offset + s.chars().count(),
+        }
+    }
+
+    fn insert_into_paragraph(&mut self, at: Caret, s: &str) -> Caret {
+        let para = &mut self.paragraphs[at.para];
+        insert_text_at_offset(para, at.offset, s);
+        Caret {
+            para: at.para,
+            offset: at.offset + s.chars().count(),
+        }
+    }
+
+    fn insert_multiline(&mut self, at: Caret, s: &str) -> Caret {
+        // Split the current paragraph at `at.offset` into (before, after).
+        let parts: Vec<&str> = s.split('\n').collect();
+        let para_idx = at.para;
+        let offset = at.offset;
+
+        let original = std::mem::take(&mut self.paragraphs[para_idx]);
+        let (mut before, after) = split_paragraph_at(&original, offset);
+        let mut after_runs = after.runs;
+        let block_style = original.style.clone();
+        // When a marked paragraph is split at column zero, the original
+        // content moves to the final paragraph, so the mark follows it.
+        // Otherwise the mark remains on the original (head) paragraph.
+        let move_mark_to_tail = block_style.marked && offset == 0;
+        before.style.marked = block_style.marked && !move_mark_to_tail;
+
+        // Insert the first chunk into `before` (the head paragraph).
+        insert_text_at_offset(&mut before, offset, parts[0]);
+        before.normalize();
+
+        // Build the sequence of new paragraphs to splice after `para_idx`.
+        let mut new_seq: Vec<Paragraph> = Vec::with_capacity(parts.len());
+        // Middle and last chunks each become a fresh paragraph carrying the
+        // block style; the final one also gets the `after` tail appended.
+        let last_idx = parts.len() - 1;
+        for (i, chunk) in parts.iter().enumerate().skip(1) {
+            let mut style = block_style.clone();
+            style.marked = move_mark_to_tail && i == last_idx;
+            let mut p = Paragraph {
+                style,
+                runs: Vec::new(),
+            };
+            if !chunk.is_empty() {
+                p.runs.push(TextRun {
+                    text: chunk.to_string(),
+                    style: TextStyle::default(),
+                });
+            }
+            if i == last_idx {
+                p.runs.append(&mut after_runs);
+            }
+            p.normalize();
+            new_seq.push(p);
+        }
+
+        // Splice the new paragraphs in right after `para_idx`.
+        let insert_pos = para_idx + 1;
+        self.paragraphs.splice(insert_pos..insert_pos, new_seq);
+        // Put `before` back into the original slot.
+        self.paragraphs[para_idx] = before;
+
+        // Resulting caret: end of the last inserted chunk.
+        let last_chunk = parts[last_idx];
+        let end_para = para_idx + parts.len() - 1;
+        let end_offset = last_chunk.chars().count();
+        Caret {
+            para: end_para,
+            offset: end_offset,
+        }
+    }
+
+    /// Delete the selection range. Returns caret at deletion point.
+    pub fn delete_range_raw(&mut self, sel: Selection) -> Caret {
+        let (a, b) = self.clamp_selection(sel);
+        if a == b {
+            return a;
+        }
+        if a.para == b.para {
+            // Single-paragraph delete.
+            let len = b.offset - a.offset;
+            remove_chars_in_paragraph(&mut self.paragraphs[a.para], a.offset, len);
+            return a;
+        }
+        // Multi-paragraph: merge [a.para .. b.para] into one paragraph,
+        // keeping text before a.offset and text after b.offset.
+        // Preserve a bookmark from either side of the merge.
+        let merged_marked = self.paragraphs[a.para..=b.para]
+            .iter()
+            .any(|paragraph| paragraph.style.marked);
+        let mut merged = std::mem::take(&mut self.paragraphs[a.para]);
+        let tail = {
+            let bp = &self.paragraphs[b.para];
+            slice_paragraph(bp, b.offset, bp.char_len())
+        };
+        // Drop chars from `merged` after a.offset.
+        let merged_len = merged.char_len();
+        if a.offset < merged_len {
+            remove_chars_in_paragraph(&mut merged, a.offset, merged_len - a.offset);
+        }
+        // Append tail.
+        for r in tail.runs {
+            merged.runs.push(r);
+        }
+        merged.style.marked = merged_marked;
+        merged.normalize();
+
+        // Remove paragraphs a.para..=b.para, then insert merged at a.para.
+        let end = b.para + 1;
+        self.paragraphs.splice(a.para..end, std::iter::once(merged));
+        a
+    }
+
+    /// Delete one char backwards from caret (Backspace). Returns new caret.
+    pub fn backspace_raw(&mut self, at: Caret) -> Caret {
+        if at.offset > 0 {
+            // Count chars to delete (handle combining marks minimally: delete 1 char).
+            remove_chars_in_paragraph(&mut self.paragraphs[at.para], at.offset - 1, 1);
+            return Caret {
+                para: at.para,
+                offset: at.offset - 1,
+            };
+        }
+        // At paragraph start: merge with previous.
+        if at.para == 0 {
+            return at;
+        }
+        let prev_len = self.para_len(at.para - 1);
+        let sel = Selection {
+            anchor: Caret {
+                para: at.para - 1,
+                offset: prev_len,
+            },
+            caret: Caret {
+                para: at.para,
+                offset: 0,
+            },
+        };
+        self.delete_range_raw(sel)
+    }
+
+    /// Delete one char forwards from caret (Delete). Returns new caret.
+    pub fn delete_forward_raw(&mut self, at: Caret) -> Caret {
+        let plen = self.para_len(at.para);
+        if at.offset < plen {
+            remove_chars_in_paragraph(&mut self.paragraphs[at.para], at.offset, 1);
+            return at;
+        }
+        if at.para + 1 < self.paragraphs.len() {
+            let sel = Selection {
+                anchor: at,
+                caret: Caret {
+                    para: at.para + 1,
+                    offset: 0,
+                },
+            };
+            return self.delete_range_raw(sel);
+        }
+        at
+    }
+
+    // ---- high-level ops with undo ----
+
+    pub fn edit_insert(&mut self, at: Caret, s: &str) -> Caret {
+        if s.is_empty() {
+            return self.clamp_caret(at);
+        }
+        let at = self.clamp_caret(at);
+        self.begin_edit(at);
+        let c = self.insert_raw(at, s);
+        self.commit();
+        c
+    }
+
+    pub fn edit_backspace(&mut self, at: Caret) -> Caret {
+        let at = self.clamp_caret(at);
+        if at == Caret::ZERO {
+            return at;
+        }
+        self.begin_grouped_edit(at, UndoGroup::Backspace { next: at });
+        let c = self.backspace_raw(at);
+        self.commit();
+        self.undo_group = Some(UndoGroup::Backspace { next: c });
+        c
+    }
+
+    pub fn edit_delete_forward(&mut self, at: Caret) -> Caret {
+        let at = self.clamp_caret(at);
+        if at == self.end_caret() {
+            return at;
+        }
+        self.begin_grouped_edit(at, UndoGroup::Delete { next: at });
+        let c = self.delete_forward_raw(at);
+        self.commit();
+        self.undo_group = Some(UndoGroup::Delete { next: c });
+        c
+    }
+
+    pub fn edit_delete_selection(&mut self, sel: Selection) -> Caret {
+        if sel.is_empty() {
+            return sel.caret;
+        }
+        self.begin_edit(sel.caret);
+        let c = self.delete_range_raw(sel);
+        self.commit();
+        c
+    }
+
+    /// Replace selection with `s`. Returns new caret.
+    pub fn edit_replace(&mut self, sel: Selection, s: &str) -> Caret {
+        if sel.is_empty() && s.is_empty() {
+            return self.clamp_caret(sel.caret);
+        }
+        self.begin_edit(sel.caret);
+        let at = if sel.is_empty() {
+            sel.caret
+        } else {
+            self.delete_range_raw(sel)
+        };
+        let c = self.insert_raw(at, s);
+        self.commit();
+        c
+    }
+
+    /// Like [`edit_replace`](Self::edit_replace) but the inserted text uses the
+    /// explicit `style` (the editor carry style) rather than inheriting the
+    /// surrounding run's style.
+    pub fn edit_replace_with_style(&mut self, sel: Selection, s: &str, style: &TextStyle) -> Caret {
+        if sel.is_empty() && s.is_empty() {
+            return self.clamp_caret(sel.caret);
+        }
+        let grouped = sel.is_empty() && !s.contains('\n');
+        let at = self.clamp_caret(sel.caret);
+        if grouped {
+            self.begin_grouped_edit(at, UndoGroup::Insert { next: at });
+        } else {
+            self.begin_edit(sel.caret);
+        }
+        let at = if sel.is_empty() {
+            at
+        } else {
+            self.delete_range_raw(sel)
+        };
+        let c = self.insert_raw_with_style(at, s, style);
+        self.commit();
+        self.undo_group = grouped.then_some(UndoGroup::Insert { next: c });
+        c
+    }
+
+    // ---- styling ----
+
+    /// Apply `modifier` to every run overlapping the selection. The selection
+    /// is split at boundaries so only covered characters are affected.
+    pub fn apply_style<F>(&mut self, sel: Selection, modifier: F)
+    where
+        F: Fn(&mut TextStyle),
+    {
+        let (a, b) = self.clamp_selection(sel);
+        self.begin_edit(sel.caret);
+        if a.para == b.para {
+            modify_range_in_paragraph(&mut self.paragraphs[a.para], a.offset, b.offset, &modifier);
+        } else {
+            // First paragraph: from a.offset .. end.
+            let end0 = self.para_len(a.para);
+            modify_range_in_paragraph(&mut self.paragraphs[a.para], a.offset, end0, &modifier);
+            // Middle full paragraphs.
+            for p in &mut self.paragraphs[a.para + 1..b.para] {
+                let plen = p.char_len();
+                modify_range_in_paragraph(p, 0, plen, &modifier);
+            }
+            // Last paragraph: 0 .. b.offset.
+            modify_range_in_paragraph(&mut self.paragraphs[b.para], 0, b.offset, &modifier);
+        }
+        self.commit();
+    }
+
+    /// Set block kind for the paragraphs overlapping the selection.
+    pub fn set_paragraph_kind(&mut self, sel: Selection, kind: ParagraphKind) {
+        let (a, b) = self.clamp_selection(sel);
+        self.begin_edit(sel.caret);
+        for p in &mut self.paragraphs[a.para..=b.para] {
+            p.style.kind = kind.clone();
+        }
+        self.commit();
+    }
+
+    /// Cycle paragraph alignment.
+    pub fn set_paragraph_align(&mut self, sel: Selection, align: Align) {
+        let (a, b) = self.clamp_selection(sel);
+        self.begin_edit(sel.caret);
+        for p in &mut self.paragraphs[a.para..=b.para] {
+            p.style.align = align;
+        }
+        self.commit();
+    }
+
+    /// Toggle the bookmark marker on one logical line. Mark changes are part
+    /// of document history and autosave just like other paragraph metadata.
+    pub fn toggle_paragraph_mark(&mut self, paragraph: usize, caret: Caret) -> Option<bool> {
+        if paragraph >= self.paragraphs.len() {
+            return None;
+        }
+        self.begin_edit(caret);
+        let marked = !self.paragraphs[paragraph].style.marked;
+        self.paragraphs[paragraph].style.marked = marked;
+        self.commit();
+        Some(marked)
+    }
+
+    /// Increase / decrease list nesting level for paragraphs in selection.
+    pub fn adjust_list_level(&mut self, sel: Selection, delta: i8) {
+        let (a, b) = self.clamp_selection(sel);
+        self.begin_edit(sel.caret);
+        for p in &mut self.paragraphs[a.para..=b.para] {
+            match &mut p.style.kind {
+                ParagraphKind::Bullet { level } => {
+                    *level = ((*level as i8) + delta).clamp(0, 6) as u8;
+                }
+                ParagraphKind::Numbered { level } => {
+                    *level = ((*level as i8) + delta).clamp(0, 6) as u8;
+                }
+                _ => {}
+            }
+        }
+        self.commit();
+    }
+
+    /// Indent/outdent all logical lines touched by the selection. List items
+    /// change nesting level; ordinary paragraphs use their block indent.
+    pub fn adjust_paragraph_indent(&mut self, sel: Selection, delta: i8) {
+        let (start, end) = self.selected_paragraph_range(sel);
+        let would_change = self.paragraphs[start..=end].iter().any(|paragraph| {
+            let current = match paragraph.style.kind {
+                ParagraphKind::Bullet { level } | ParagraphKind::Numbered { level } => level,
+                _ => paragraph.style.indent,
+            };
+            ((current as i8) + delta).clamp(0, 6) as u8 != current
+        });
+        if !would_change {
+            return;
+        }
+
+        self.begin_edit(sel.caret);
+        for paragraph in &mut self.paragraphs[start..=end] {
+            match &mut paragraph.style.kind {
+                ParagraphKind::Bullet { level } | ParagraphKind::Numbered { level } => {
+                    *level = ((*level as i8) + delta).clamp(0, 6) as u8;
+                }
+                _ => {
+                    paragraph.style.indent =
+                        ((paragraph.style.indent as i8) + delta).clamp(0, 6) as u8;
+                }
+            }
+        }
+        self.commit();
+    }
+
+    /// Move the selected paragraph block one line up (`direction < 0`) or down
+    /// (`direction > 0`), preserving rich paragraph/run structure.
+    pub fn move_selected_paragraphs(&mut self, sel: Selection, direction: i8) -> Selection {
+        let (start, end) = self.selected_paragraph_range(sel);
+        let delta = if direction < 0 {
+            if start == 0 {
+                return sel;
+            }
+            -1isize
+        } else {
+            if end + 1 >= self.paragraphs.len() {
+                return sel;
+            }
+            1isize
+        };
+
+        self.begin_edit(sel.caret);
+        if delta < 0 {
+            self.paragraphs[start - 1..=end].rotate_left(1);
+        } else {
+            self.paragraphs[start..=end + 1].rotate_right(1);
+        }
+        self.commit();
+
+        Selection {
+            anchor: shift_caret_paragraph(sel.anchor, delta),
+            caret: shift_caret_paragraph(sel.caret, delta),
+        }
+    }
+
+    /// Duplicate the selected paragraph block above (`direction < 0`) or below
+    /// (`direction > 0`). The returned selection follows the new copy, matching
+    /// common editor behavior.
+    pub fn duplicate_selected_paragraphs(&mut self, sel: Selection, direction: i8) -> Selection {
+        let (start, end) = self.selected_paragraph_range(sel);
+        let copies = self.paragraphs[start..=end].to_vec();
+        let count = copies.len();
+        self.begin_edit(sel.caret);
+        let insert_at = if direction < 0 { start } else { end + 1 };
+        self.paragraphs.splice(insert_at..insert_at, copies);
+        self.commit();
+
+        if direction < 0 {
+            sel
+        } else {
+            let delta = count as isize;
+            Selection {
+                anchor: shift_caret_paragraph(sel.anchor, delta),
+                caret: shift_caret_paragraph(sel.caret, delta),
+            }
+        }
+    }
+
+    /// Delete the current logical line or every whole line touched by the
+    /// selection. The document invariant of at least one paragraph is kept.
+    pub fn delete_selected_paragraphs(&mut self, sel: Selection) -> Selection {
+        let (start, end) = self.selected_paragraph_range(sel);
+        let preferred_offset = sel.caret.offset;
+        self.begin_edit(sel.caret);
+        self.paragraphs.drain(start..=end);
+        if self.paragraphs.is_empty() {
+            self.paragraphs.push(Paragraph::new_body());
+        }
+        self.commit();
+
+        let para = start.min(self.paragraphs.len() - 1);
+        Selection::caret_only(Caret {
+            para,
+            offset: preferred_offset.min(self.para_len(para)),
+        })
+    }
+
+    /// Paragraph range touched by a selection, using editor-style line rules:
+    /// a selection ending at column zero does not include that final line.
+    fn selected_paragraph_range(&self, sel: Selection) -> (usize, usize) {
+        let (start, mut end) = self.clamp_selection(sel);
+        if end.para > start.para && end.offset == 0 {
+            end.para -= 1;
+        }
+        (start.para, end.para)
+    }
+
+    /// Insert `new_paras` paragraphs immediately after paragraph index `after`.
+    /// Records an undo entry.
+    pub fn splice_paragraphs_after(&mut self, after: usize, new_paras: Vec<Paragraph>) {
+        let para = after.min(self.paragraphs.len().saturating_sub(1));
+        let caret = Caret {
+            para,
+            offset: self.para_len(para),
+        };
+        self.splice_paragraphs_after_at(after, caret, new_paras);
+    }
+
+    pub fn splice_paragraphs_after_at(
+        &mut self,
+        after: usize,
+        caret: Caret,
+        new_paras: Vec<Paragraph>,
+    ) {
+        self.begin_edit(caret);
+        let insert_pos = (after + 1).min(self.paragraphs.len());
+        self.paragraphs.splice(insert_pos..insert_pos, new_paras);
+        self.commit();
+    }
+
+    /// Read-only access to paragraph at index (for layout).
+    pub fn paragraph(&self, idx: usize) -> Option<&Paragraph> {
+        self.paragraphs.get(idx)
+    }
+}
+
+fn shift_caret_paragraph(caret: Caret, delta: isize) -> Caret {
+    Caret {
+        para: caret.para.saturating_add_signed(delta),
+        offset: caret.offset,
+    }
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---- paragraph-level helpers ----
+
+/// Insert text at a char offset within a paragraph, splitting runs as needed.
+fn insert_text_at_offset(para: &mut Paragraph, offset: usize, s: &str) {
+    if s.is_empty() {
+        return;
+    }
+    let style = current_style_at(para, offset);
+    insert_text_at_offset_with_style(para, offset, s, style);
+}
+
+/// Insert text at a char offset with an explicit style (does not inherit the
+/// surrounding run's style). Used so typed text honors the editor carry style.
+fn insert_text_at_offset_with_style(
+    para: &mut Paragraph,
+    offset: usize,
+    s: &str,
+    style: TextStyle,
+) {
+    if s.is_empty() {
+        return;
+    }
+    if para.runs.is_empty() {
+        para.runs.push(TextRun {
+            text: s.to_string(),
+            style,
+        });
+        return;
+    }
+
+    let target = offset.min(para.char_len());
+    let mut position = 0usize;
+    for index in 0..para.runs.len() {
+        let run_len = para.runs[index].text.chars().count();
+        if target > position + run_len {
+            position += run_len;
+            continue;
+        }
+
+        let local_offset = target - position;
+        let byte_offset = char_to_byte_offset(&para.runs[index].text, local_offset);
+        if para.runs[index].style == style {
+            para.runs[index].text.insert_str(byte_offset, s);
+            return;
+        }
+
+        // Only a style boundary needs a local run split. Move the existing run
+        // out instead of cloning the entire paragraph.
+        let mut original = para.runs.remove(index);
+        let original_style = original.style.clone();
+        let right = original.text.split_off(byte_offset);
+        let mut replacement = Vec::with_capacity(3);
+        if !original.text.is_empty() {
+            replacement.push(original);
+        }
+        replacement.push(TextRun {
+            text: s.to_string(),
+            style,
+        });
+        if !right.is_empty() {
+            replacement.push(TextRun {
+                text: right,
+                style: original_style,
+            });
+        }
+        para.runs.splice(index..index, replacement);
+        para.normalize();
+        return;
+    }
+
+    // Defensive fallback for a clamped offset after the final run.
+    para.runs.push(TextRun {
+        text: s.to_string(),
+        style,
+    });
+    para.normalize();
+}
+
+fn char_to_byte_offset(text: &str, char_offset: usize) -> usize {
+    text.char_indices()
+        .nth(char_offset)
+        .map(|(byte, _)| byte)
+        .unwrap_or(text.len())
+}
+
+fn remove_chars_in_paragraph(para: &mut Paragraph, offset: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = offset.saturating_add(len);
+    let mut position = 0usize;
+    for run in &mut para.runs {
+        let run_len = run.text.chars().count();
+        let run_start = position;
+        let run_end = position + run_len;
+        position = run_end;
+        if run_end <= offset || run_start >= end {
+            continue;
+        }
+        let local_start = offset.saturating_sub(run_start).min(run_len);
+        let local_end = end.saturating_sub(run_start).min(run_len);
+        let byte_start = char_to_byte_offset(&run.text, local_start);
+        let byte_end = char_to_byte_offset(&run.text, local_end);
+        run.text.replace_range(byte_start..byte_end, "");
+    }
+    para.normalize();
+}
+
+/// Modify styles of chars in [start, end) within one paragraph.
+fn modify_range_in_paragraph<F>(para: &mut Paragraph, start: usize, end: usize, f: &F)
+where
+    F: Fn(&mut TextStyle),
+{
+    if start >= end {
+        return;
+    }
+    let (before, rest) = split_paragraph_at(para, start);
+    let (mut mid, after) = split_paragraph_at(&rest, end - start);
+    for r in &mut mid.runs {
+        f(&mut r.style);
+    }
+    let mut runs = Vec::with_capacity(before.runs.len() + mid.runs.len() + after.runs.len());
+    runs.extend(before.runs);
+    runs.extend(mid.runs);
+    runs.extend(after.runs);
+    para.runs = runs;
+    para.normalize();
+}
+
+/// Return a sub-paragraph containing chars in [start, end).
+fn slice_paragraph(para: &Paragraph, start: usize, end: usize) -> Paragraph {
+    let (_before, rest) = split_paragraph_at(para, start);
+    let (mid, _after) = split_paragraph_at(&rest, end - start);
+    Paragraph {
+        style: para.style.clone(),
+        runs: mid.runs,
+    }
+}
+
+/// Style in effect just before `offset` (used when inserting new chars so they
+/// inherit the surrounding style). Falls back to default at offset 0.
+fn current_style_at(para: &Paragraph, offset: usize) -> TextStyle {
+    let mut pos = 0usize;
+    for r in &para.runs {
+        let len = r.text.chars().count();
+        if pos + len >= offset && offset > 0 {
+            return r.style.clone();
+        }
+        pos += len;
+    }
+    // If offset == end, inherit last run's style.
+    if let Some(last) = para.runs.last() {
+        if offset >= pos {
+            return last.style.clone();
+        }
+    }
+    TextStyle::default()
+}
+
+// ===================== tests =====================
+#[cfg(test)]
+#[allow(clippy::items_after_test_module)]
+mod tests {
+    use super::*;
+
+    fn para(idx: usize, off: usize) -> Caret {
+        Caret {
+            para: idx,
+            offset: off,
+        }
+    }
+
+    /// Build a selection between two carets.
+    fn sel2(a: Caret, b: Caret) -> Selection {
+        Selection {
+            anchor: a,
+            caret: b,
+        }
+    }
+
+    /// Build a Document from plain text lines (split on '\n').
+    fn doc_from_lines(lines: &str) -> Document {
+        Document::from_plain_text(lines)
+    }
+
+    /// Collect all run texts of a paragraph into one string.
+    fn para_text(d: &Document, idx: usize) -> String {
+        d.paragraph(idx).map(|p| p.text()).unwrap_or_default()
+    }
+
+    // ---- construction & basic accessors ----
+
+    #[test]
+    fn empty_doc_has_one_empty_paragraph() {
+        let d = Document::new();
+        assert_eq!(d.paragraph_count(), 1);
+        assert_eq!(d.para_len(0), 0);
+        assert_eq!(d.total_chars(), 0);
+        assert!(d.paragraph(0).unwrap().runs.is_empty());
+        assert!(!d.dirty(), "fresh document should not be dirty");
+    }
+
+    #[test]
+    fn from_plain_text_splits_paragraphs_on_newlines() {
+        let d = doc_from_lines("alpha\nbeta\n\ngamma");
+        assert_eq!(d.paragraph_count(), 4);
+        assert_eq!(para_text(&d, 0), "alpha");
+        assert_eq!(para_text(&d, 1), "beta");
+        assert_eq!(para_text(&d, 2), "");
+        assert_eq!(para_text(&d, 3), "gamma");
+        assert_eq!(d.total_chars(), "alphabeta".len() + "gamma".len());
+    }
+
+    #[test]
+    fn from_plain_text_handles_empty_and_trailing_newline() {
+        let d = Document::from_plain_text("");
+        assert_eq!(d.paragraph_count(), 1);
+        // A single trailing newline yields two paragraphs (second empty).
+        let d = Document::from_plain_text("hi\n");
+        assert_eq!(d.paragraph_count(), 2);
+        assert_eq!(para_text(&d, 0), "hi");
+        assert_eq!(para_text(&d, 1), "");
+    }
+
+    // ---- caret clamping ----
+
+    #[test]
+    fn clamp_caret_bounds_to_valid_ranges() {
+        let d = doc_from_lines("ab\ncde");
+        // Out-of-range para clamps to last.
+        let c = d.clamp_caret(para(99, 0));
+        assert_eq!(c, para(1, 0));
+        // Out-of-range offset clamps to para length.
+        let c = d.clamp_caret(para(0, 99));
+        assert_eq!(c, para(0, 2));
+        // Offset one-past-end is allowed (insertion point).
+        let c = d.clamp_caret(para(1, 3));
+        assert_eq!(c, para(1, 3));
+    }
+
+    #[test]
+    fn end_caret_points_to_document_end() {
+        let d = doc_from_lines("ab\ncde");
+        assert_eq!(d.end_caret(), para(1, 3));
+    }
+
+    // ---- insertion ----
+
+    #[test]
+    fn insert_raw_appends_into_single_paragraph() {
+        let mut d = doc_from_lines("hello");
+        let caret = d.insert_raw(para(0, 5), " world");
+        assert_eq!(caret, para(0, 11));
+        assert_eq!(para_text(&d, 0), "hello world");
+        assert_eq!(d.paragraph_count(), 1);
+    }
+
+    #[test]
+    fn insert_raw_in_middle_splits_run_text_correctly() {
+        let mut d = doc_from_lines("hello");
+        let caret = d.insert_raw(para(0, 2), "XYZ");
+        assert_eq!(caret, para(0, 5));
+        assert_eq!(para_text(&d, 0), "heXYZllo");
+    }
+
+    #[test]
+    fn insert_raw_with_newline_creates_new_paragraph() {
+        let mut d = doc_from_lines("hello world");
+        // Insert a newline between "hello" and " world".
+        let caret = d.insert_raw(para(0, 5), "\n");
+        assert_eq!(d.paragraph_count(), 2);
+        assert_eq!(para_text(&d, 0), "hello");
+        assert_eq!(para_text(&d, 1), " world");
+        assert_eq!(caret, para(1, 0));
+    }
+
+    #[test]
+    fn insert_raw_multiline_spawns_multiple_paragraphs() {
+        let mut d = doc_from_lines("ab\nef");
+        // In paragraph 0 ("ab") at offset 1, insert "X\nY\nZ".
+        // Original "ab" splits at offset 1 -> before="a", after="b".
+        // parts = ["X","Y","Z"]; before gets "X" appended -> "aX";
+        // "Y" -> new para; "Z" (last) + after "b" -> "Zb".
+        // Original para 1 ("ef") shifts to index 3.
+        let caret = d.insert_raw(para(0, 1), "X\nY\nZ");
+        assert_eq!(d.paragraph_count(), 4);
+        assert_eq!(para_text(&d, 0), "aX");
+        assert_eq!(para_text(&d, 1), "Y");
+        assert_eq!(para_text(&d, 2), "Zb");
+        assert_eq!(para_text(&d, 3), "ef");
+        assert_eq!(caret, para(2, 1));
+    }
+
+    // ---- deletion ----
+
+    #[test]
+    fn delete_range_raw_within_one_paragraph() {
+        let mut d = doc_from_lines("hello world");
+        let caret = d.delete_range_raw(sel2(para(0, 5), para(0, 11)));
+        assert_eq!(caret, para(0, 5));
+        assert_eq!(para_text(&d, 0), "hello");
+        assert_eq!(d.paragraph_count(), 1);
+    }
+
+    #[test]
+    fn delete_range_raw_across_paragraphs_merges() {
+        let mut d = doc_from_lines("hello\nworld");
+        // Delete from end of para 0 to start of para 1 (the paragraph break).
+        let caret = d.delete_range_raw(sel2(para(0, 5), para(1, 0)));
+        assert_eq!(caret, para(0, 5));
+        assert_eq!(d.paragraph_count(), 1);
+        assert_eq!(para_text(&d, 0), "helloworld");
+    }
+
+    #[test]
+    fn delete_range_raw_collapsing_full_paragraphs() {
+        let mut d = doc_from_lines("aa\nbb\ncc\ndd");
+        // Virtual plain text: "aa\nbb\ncc\ndd". Deleting para(1,0)..para(2,2)
+        // removes the substring "bb\ncc", leaving "aa\n\ndd" -> 3 paragraphs,
+        // with an empty paragraph between "aa" and "dd" (the newline before bb
+        // and after cc are preserved). This matches plain-text semantics.
+        let caret = d.delete_range_raw(sel2(para(1, 0), para(2, 2)));
+        assert_eq!(caret, para(1, 0));
+        assert_eq!(d.paragraph_count(), 3);
+        assert_eq!(para_text(&d, 0), "aa");
+        assert_eq!(para_text(&d, 1), "");
+        assert_eq!(para_text(&d, 2), "dd");
+    }
+
+    #[test]
+    fn delete_range_raw_empty_selection_is_noop() {
+        let mut d = doc_from_lines("hello");
+        let caret = d.delete_range_raw(sel2(para(0, 2), para(0, 2)));
+        assert_eq!(caret, para(0, 2));
+        assert_eq!(para_text(&d, 0), "hello");
+    }
+
+    // ---- backspace / forward delete ----
+
+    #[test]
+    fn backspace_raw_within_paragraph() {
+        let mut d = doc_from_lines("hello");
+        let caret = d.backspace_raw(para(0, 5));
+        assert_eq!(caret, para(0, 4));
+        assert_eq!(para_text(&d, 0), "hell");
+    }
+
+    #[test]
+    fn backspace_raw_at_paragraph_start_merges_with_previous() {
+        let mut d = doc_from_lines("abc\ndef");
+        let caret = d.backspace_raw(para(1, 0));
+        assert_eq!(caret, para(0, 3));
+        assert_eq!(d.paragraph_count(), 1);
+        assert_eq!(para_text(&d, 0), "abcdef");
+    }
+
+    #[test]
+    fn backspace_at_offset_zero_first_paragraph_is_noop() {
+        let mut d = doc_from_lines("abc");
+        let caret = d.backspace_raw(para(0, 0));
+        assert_eq!(caret, para(0, 0));
+        assert_eq!(para_text(&d, 0), "abc");
+    }
+
+    #[test]
+    fn delete_forward_raw_within_paragraph() {
+        let mut d = doc_from_lines("hello");
+        let caret = d.delete_forward_raw(para(0, 0));
+        assert_eq!(caret, para(0, 0));
+        assert_eq!(para_text(&d, 0), "ello");
+    }
+
+    #[test]
+    fn delete_forward_raw_at_paragraph_end_merges_with_next() {
+        let mut d = doc_from_lines("abc\ndef");
+        let caret = d.delete_forward_raw(para(0, 3));
+        assert_eq!(caret, para(0, 3));
+        assert_eq!(d.paragraph_count(), 1);
+        assert_eq!(para_text(&d, 0), "abcdef");
+    }
+
+    // ---- style application & run normalization ----
+
+    #[test]
+    fn apply_style_bold_creates_separate_bold_run() {
+        let mut d = doc_from_lines("hello");
+        d.apply_style(sel2(para(0, 1), para(0, 4)), |s| s.bold = true);
+        let p = d.paragraph(0).unwrap();
+        // Expect runs: "h"(normal) "ell"(bold) "o"(normal).
+        assert_eq!(p.runs.len(), 3);
+        assert_eq!(p.runs[0].text, "h");
+        assert!(!p.runs[0].style.bold);
+        assert_eq!(p.runs[1].text, "ell");
+        assert!(p.runs[1].style.bold);
+        assert_eq!(p.runs[2].text, "o");
+        assert!(!p.runs[2].style.bold);
+    }
+
+    #[test]
+    fn normalize_merges_adjacent_equal_style_runs() {
+        let mut p = Paragraph::new_body();
+        // Two adjacent runs with identical style should merge.
+        let s = TextStyle::default();
+        p.runs.push(TextRun {
+            text: "foo".into(),
+            style: s.clone(),
+        });
+        p.runs.push(TextRun {
+            text: "bar".into(),
+            style: s.clone(),
+        });
+        p.normalize();
+        assert_eq!(p.runs.len(), 1);
+        assert_eq!(p.text(), "foobar");
+    }
+
+    #[test]
+    fn normalize_prunes_empty_runs() {
+        let mut p = Paragraph::new_body();
+        p.runs.push(TextRun {
+            text: "".into(),
+            style: TextStyle::default(),
+        });
+        p.runs.push(TextRun {
+            text: "x".into(),
+            style: TextStyle::default(),
+        });
+        p.normalize();
+        assert_eq!(p.runs.len(), 1);
+        assert_eq!(p.text(), "x");
+    }
+
+    #[test]
+    fn apply_style_across_paragraphs_affects_each() {
+        let mut d = doc_from_lines("ab\ncd");
+        // Select entire content.
+        d.apply_style(sel2(para(0, 0), para(1, 2)), |s| s.italic = true);
+        for p in &d.paragraphs {
+            for r in &p.runs {
+                assert!(r.style.italic, "all runs should be italic");
+            }
+        }
+    }
+
+    #[test]
+    fn apply_style_color_sets_optional_color_field() {
+        let mut d = doc_from_lines("hello");
+        let red = Color32::from_rgb(255, 0, 0);
+        d.apply_style(sel2(para(0, 0), para(0, 5)), |s| s.color = Some(red));
+        assert_eq!(d.paragraph(0).unwrap().runs[0].style.color, Some(red));
+    }
+
+    // ---- block operations ----
+
+    #[test]
+    fn set_paragraph_kind_changes_block_type() {
+        let mut d = doc_from_lines("title\nbody");
+        d.set_paragraph_kind(Selection::caret_only(para(0, 0)), ParagraphKind::Heading1);
+        assert_eq!(d.paragraph(0).unwrap().style.kind, ParagraphKind::Heading1);
+        assert_eq!(d.paragraph(1).unwrap().style.kind, ParagraphKind::Body);
+    }
+
+    #[test]
+    fn set_paragraph_kind_spans_selection_range() {
+        let mut d = doc_from_lines("a\nb\nc");
+        d.set_paragraph_kind(sel2(para(0, 0), para(2, 1)), ParagraphKind::Quote);
+        for p in &d.paragraphs {
+            assert_eq!(p.style.kind, ParagraphKind::Quote);
+        }
+    }
+
+    #[test]
+    fn set_paragraph_align_sets_alignment() {
+        let mut d = doc_from_lines("a\nb");
+        d.set_paragraph_align(Selection::caret_only(para(1, 0)), Align::Center);
+        assert_eq!(d.paragraph(0).unwrap().style.align, Align::Left);
+        assert_eq!(d.paragraph(1).unwrap().style.align, Align::Center);
+    }
+
+    #[test]
+    fn adjust_list_level_clamps_to_zero_and_six() {
+        let mut d = doc_from_lines("a\nb\nc");
+        d.set_paragraph_kind(
+            Selection::caret_only(para(0, 0)),
+            ParagraphKind::Bullet { level: 0 },
+        );
+        // Outdent below 0 is a no-op.
+        d.adjust_list_level(Selection::caret_only(para(0, 0)), -1);
+        assert_eq!(
+            d.paragraph(0).unwrap().style.kind,
+            ParagraphKind::Bullet { level: 0 }
+        );
+        // Indent to max (6).
+        for _ in 0..10 {
+            d.adjust_list_level(Selection::caret_only(para(0, 0)), 1);
+        }
+        assert_eq!(
+            d.paragraph(0).unwrap().style.kind,
+            ParagraphKind::Bullet { level: 6 }
+        );
+    }
+
+    #[test]
+    fn adjust_list_level_only_affects_list_items() {
+        let mut d = doc_from_lines("a\nb");
+        d.set_paragraph_kind(
+            Selection::caret_only(para(0, 0)),
+            ParagraphKind::Bullet { level: 1 },
+        );
+        // para 1 stays Body; indenting should not turn it into a list.
+        d.adjust_list_level(sel2(para(0, 0), para(1, 0)), 1);
+        assert_eq!(d.paragraph(1).unwrap().style.kind, ParagraphKind::Body);
+    }
+
+    #[test]
+    fn paragraph_indent_uses_editor_line_selection_rules() {
+        let mut d = doc_from_lines("one\ntwo\nthree");
+        // Ending at column zero excludes the final line, as in VS Code.
+        let selection = sel2(para(0, 1), para(2, 0));
+        d.adjust_paragraph_indent(selection, 1);
+        assert_eq!(d.paragraph(0).unwrap().style.indent, 1);
+        assert_eq!(d.paragraph(1).unwrap().style.indent, 1);
+        assert_eq!(d.paragraph(2).unwrap().style.indent, 0);
+
+        d.adjust_paragraph_indent(selection, -1);
+        assert_eq!(d.paragraph(0).unwrap().style.indent, 0);
+        assert_eq!(d.paragraph(1).unwrap().style.indent, 0);
+    }
+
+    #[test]
+    fn paragraph_mark_is_undoable_and_follows_content_split_at_line_start() {
+        let mut d = Document::from_plain_text("first\nsecond");
+        assert_eq!(d.toggle_paragraph_mark(1, para(1, 0)), Some(true));
+        assert!(d.paragraphs[1].style.marked);
+
+        let caret = d.edit_insert(para(1, 0), "\n");
+        assert_eq!(caret, para(2, 0));
+        assert!(!d.paragraphs[1].style.marked);
+        assert!(d.paragraphs[2].style.marked);
+
+        d.undo_with_caret(caret).expect("undo line split");
+        assert_eq!(d.paragraph_count(), 2);
+        assert!(d.paragraphs[1].style.marked);
+    }
+
+    #[test]
+    fn move_selected_paragraphs_preserves_selection_and_rich_content() {
+        let mut d = doc_from_lines("one\ntwo\nthree");
+        d.paragraphs[1].runs[0].style.bold = true;
+        let selection = Selection::caret_only(para(1, 2));
+
+        let moved = d.move_selected_paragraphs(selection, -1);
+        assert_eq!(d.to_plain_text(), "two\none\nthree");
+        assert!(d.paragraphs[0].runs[0].style.bold);
+        assert_eq!(moved, Selection::caret_only(para(0, 2)));
+
+        d.undo();
+        assert_eq!(d.to_plain_text(), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn duplicate_selected_paragraphs_follows_the_new_copy() {
+        let mut d = doc_from_lines("one\ntwo\nthree");
+        let selection = sel2(para(0, 1), para(2, 0));
+        let duplicated = d.duplicate_selected_paragraphs(selection, 1);
+
+        assert_eq!(d.to_plain_text(), "one\ntwo\none\ntwo\nthree");
+        assert_eq!(duplicated.anchor, para(2, 1));
+        assert_eq!(duplicated.caret, para(4, 0));
+    }
+
+    #[test]
+    fn delete_selected_paragraphs_removes_whole_lines_and_keeps_document_valid() {
+        let mut d = doc_from_lines("one\ntwo\nthree");
+        let selection = sel2(para(0, 1), para(2, 0));
+        let caret = d.delete_selected_paragraphs(selection);
+        assert_eq!(d.to_plain_text(), "three");
+        assert_eq!(caret, Selection::caret_only(Caret::ZERO));
+
+        d.delete_selected_paragraphs(Selection::caret_only(Caret::ZERO));
+        assert_eq!(d.paragraph_count(), 1);
+        assert_eq!(d.to_plain_text(), "");
+
+        d.undo();
+        assert_eq!(d.to_plain_text(), "three");
+    }
+
+    // ---- splice ----
+
+    #[test]
+    fn splice_paragraphs_after_inserts_at_correct_position() {
+        let mut d = doc_from_lines("a\nb\nc");
+        let new = vec![Paragraph::from_text("x"), Paragraph::from_text("y")];
+        d.splice_paragraphs_after(1, new);
+        assert_eq!(d.paragraph_count(), 5);
+        assert_eq!(para_text(&d, 0), "a");
+        assert_eq!(para_text(&d, 1), "b");
+        assert_eq!(para_text(&d, 2), "x");
+        assert_eq!(para_text(&d, 3), "y");
+        assert_eq!(para_text(&d, 4), "c");
+    }
+
+    #[test]
+    fn splice_paragraphs_after_past_end_appends() {
+        let mut d = doc_from_lines("only");
+        let new = vec![Paragraph::from_text("tail")];
+        d.splice_paragraphs_after(99, new);
+        assert_eq!(d.paragraph_count(), 2);
+        assert_eq!(para_text(&d, 1), "tail");
+    }
+
+    // ---- undo / redo ----
+
+    #[test]
+    fn undo_restores_previous_content() {
+        let mut d = doc_from_lines("hello");
+        d.edit_insert(para(0, 5), "!");
+        assert_eq!(para_text(&d, 0), "hello!");
+        assert!(d.can_undo());
+        d.undo();
+        assert_eq!(para_text(&d, 0), "hello");
+        assert!(!d.can_undo());
+    }
+
+    #[test]
+    fn redo_reapplies_after_undo() {
+        let mut d = doc_from_lines("hello");
+        d.edit_insert(para(0, 5), "!");
+        d.undo();
+        assert!(d.can_redo());
+        d.redo();
+        assert_eq!(para_text(&d, 0), "hello!");
+        assert!(!d.can_redo());
+    }
+
+    #[test]
+    fn consecutive_editor_typing_uses_one_undo_snapshot() {
+        let mut d = Document::new();
+        let style = TextStyle::default();
+        let mut caret = Caret::ZERO;
+        for ch in ["a", "中", "😀", "z"] {
+            caret = d.edit_replace_with_style(Selection::caret_only(caret), ch, &style);
+        }
+        assert_eq!(
+            d.undo_stack.len(),
+            1,
+            "typing must not clone the document per key"
+        );
+        assert_eq!(d.to_plain_text(), "a中😀z");
+        d.undo();
+        assert_eq!(d.to_plain_text(), "");
+        d.redo();
+        assert_eq!(d.to_plain_text(), "a中😀z");
+    }
+
+    #[test]
+    fn navigation_boundary_starts_a_new_typing_undo_group() {
+        let mut d = Document::new();
+        let style = TextStyle::default();
+        let a = d.edit_replace_with_style(Selection::caret_only(Caret::ZERO), "a", &style);
+        d.break_undo_group();
+        d.edit_replace_with_style(Selection::caret_only(a), "b", &style);
+        assert_eq!(d.undo_stack.len(), 2);
+        d.undo();
+        assert_eq!(d.to_plain_text(), "a");
+    }
+
+    #[test]
+    fn new_edit_after_undo_clears_redo_stack() {
+        let mut d = doc_from_lines("hello");
+        d.edit_insert(para(0, 5), "A");
+        d.edit_insert(para(0, 6), "B");
+        d.undo(); // back to "helloA"
+        assert!(d.can_redo());
+        d.edit_insert(para(0, 6), "C"); // new edit branch
+        assert!(!d.can_redo(), "redo stack must be cleared on new edit");
+        assert_eq!(para_text(&d, 0), "helloAC");
+    }
+
+    #[test]
+    fn undo_restores_paragraph_structure() {
+        let mut d = doc_from_lines("abc");
+        d.edit_insert(para(0, 1), "\n"); // splits into "a" | "bc"
+        assert_eq!(d.paragraph_count(), 2);
+        d.undo();
+        assert_eq!(d.paragraph_count(), 1);
+        assert_eq!(para_text(&d, 0), "abc");
+    }
+
+    // ---- dirty tracking ----
+
+    #[test]
+    fn edits_mark_document_dirty_and_set_clean_clears_it() {
+        let mut d = doc_from_lines("hello");
+        assert!(!d.dirty());
+        d.edit_insert(para(0, 5), "!");
+        assert!(d.dirty());
+        d.set_clean();
+        assert!(!d.dirty());
+    }
+
+    #[test]
+    fn undo_and_redo_preserve_the_current_save_checkpoint() {
+        let mut d = Document::new();
+        let style = TextStyle::default();
+        let after_a = d.edit_replace_with_style(Selection::caret_only(Caret::ZERO), "a", &style);
+        d.set_clean();
+        d.edit_replace_with_style(Selection::caret_only(after_a), "b", &style);
+
+        assert!(d.dirty());
+        d.undo();
+        assert_eq!(d.to_plain_text(), "a");
+        assert!(!d.dirty(), "undoing to the saved contents must be clean");
+        d.redo();
+        assert_eq!(d.to_plain_text(), "ab");
+        assert!(d.dirty(), "redoing past the save point must be dirty");
+    }
+
+    #[test]
+    fn saving_an_undone_state_moves_the_clean_checkpoint() {
+        let mut d = Document::new();
+        let style = TextStyle::default();
+        let after_a = d.edit_replace_with_style(Selection::caret_only(Caret::ZERO), "a", &style);
+        d.break_undo_group();
+        d.edit_replace_with_style(Selection::caret_only(after_a), "b", &style);
+        d.undo();
+        d.set_clean();
+
+        d.undo();
+        assert_eq!(d.to_plain_text(), "");
+        assert!(d.dirty(), "older content differs from the new saved state");
+        d.redo();
+        assert_eq!(d.to_plain_text(), "a");
+        assert!(!d.dirty(), "redo must find the moved save checkpoint");
+        d.redo();
+        assert_eq!(d.to_plain_text(), "ab");
+        assert!(d.dirty());
+    }
+
+    #[test]
+    fn to_plain_text_roundtrips_paragraphs_with_newlines() {
+        let original = "line one\nline two\n\nempty above";
+        let d = doc_from_lines(original);
+        let out = d.to_plain_text();
+        assert_eq!(out, original);
+    }
+
+    // ---- unicode handling ----
+
+    #[test]
+    fn unicode_graphemes_count_as_single_chars() {
+        // "héllo" — 'é' is one char (precomposed). Each char is one offset.
+        let mut d = doc_from_lines("héllo");
+        assert_eq!(d.para_len(0), 5);
+        let caret = d.insert_raw(para(0, 1), "X");
+        assert_eq!(caret, para(0, 2));
+        assert_eq!(para_text(&d, 0), "hXéllo");
+    }
+
+    #[test]
+    fn backspace_deletes_one_unicode_char() {
+        let mut d = doc_from_lines("日本語");
+        let caret = d.backspace_raw(para(0, 3));
+        assert_eq!(caret, para(0, 2));
+        assert_eq!(para_text(&d, 0), "日本");
+    }
+
+    #[test]
+    fn selection_ordering_returns_min_max() {
+        let sel = sel2(para(2, 4), para(0, 1));
+        let (a, b) = sel.ordered();
+        assert_eq!(a, para(0, 1));
+        assert_eq!(b, para(2, 4));
+    }
+
+    #[test]
+    fn selection_is_empty_when_anchor_equals_caret() {
+        assert!(Selection::caret_only(para(0, 0)).is_empty());
+        assert!(!sel2(para(0, 0), para(0, 1)).is_empty());
+    }
+}
+
+/// Split a paragraph at `offset` into (left_part_with_runs_before, right_part_with_runs_from_offset).
+/// Each side preserves the paragraph's block style. The original paragraph is
+/// not mutated.
+fn split_paragraph_at(para: &Paragraph, offset: usize) -> (Paragraph, Paragraph) {
+    let mut left = Paragraph {
+        style: para.style.clone(),
+        runs: Vec::new(),
+    };
+    let mut right = Paragraph {
+        style: para.style.clone(),
+        runs: Vec::new(),
+    };
+    let mut pos = 0usize;
+    let mut consumed_all_left = false;
+    for r in &para.runs {
+        let chars: Vec<char> = r.text.chars().collect();
+        let len = chars.len();
+        let run_start = pos;
+        let run_end = pos + len;
+        if run_end <= offset {
+            // Entirely left.
+            left.runs.push(r.clone());
+        } else if run_start >= offset {
+            // Entirely right.
+            right.runs.push(r.clone());
+        } else {
+            // Split this run.
+            let split_at = offset - run_start;
+            left.runs.push(TextRun {
+                text: chars[..split_at].iter().collect(),
+                style: r.style.clone(),
+            });
+            right.runs.push(TextRun {
+                text: chars[split_at..].iter().collect(),
+                style: r.style.clone(),
+            });
+            consumed_all_left = true;
+        }
+        pos = run_end;
+        let _ = consumed_all_left;
+    }
+    let _ = offset;
+    (left, right)
+}
