@@ -960,8 +960,18 @@ fn handle_pointer(editor: &mut Editor, response: &Response, layouts: &[ParaLayou
         }
     }
 
-    if response.clicked() || response.drag_started() {
-        if let Some(pos) = response.interact_pointer_pos() {
+    if response.clicked() || response.drag_started_by(egui::PointerButton::Primary) {
+        // A click-and-drag response becomes `drag_started` only after the
+        // pointer has crossed egui's drag threshold. Using the live pointer
+        // here shifts the selection anchor in the drag direction (often by
+        // one character). Preserve the position where the button was actually
+        // pressed; the live pointer below remains the moving selection end.
+        let start_pos = if response.drag_started_by(egui::PointerButton::Primary) {
+            response.ctx.input(|input| input.pointer.press_origin())
+        } else {
+            response.interact_pointer_pos()
+        };
+        if let Some(pos) = start_pos {
             let caret = hit_test(editor, layouts, pos);
             if editor.view.click_count >= 3 {
                 // Paragraph selection.
@@ -1239,7 +1249,10 @@ fn handle_keyboard(editor: &mut Editor, ctx: &Context, layouts: &[ParaLayoutEntr
         .any(|event| matches!(event, egui::Event::Cut))
         || input.consume_key(Modifiers::CTRL, Key::X);
     if cut_requested {
-        if !editor.view.selection.is_empty() {
+        if editor.view.selection.is_empty() {
+            copy_current_line(editor, ctx);
+            editor.delete_selected_lines();
+        } else {
             copy_selection(editor, ctx);
             editor.backspace();
         }
@@ -1327,7 +1340,7 @@ fn handle_keyboard(editor: &mut Editor, ctx: &Context, layouts: &[ParaLayoutEntr
         return;
     }
     if input.consume_key(Modifiers::NONE, Key::Enter) {
-        editor.insert_text("\n");
+        editor.insert_newline();
         return;
     }
 
@@ -1365,6 +1378,18 @@ fn copy_selection(editor: &Editor, ctx: &Context) {
             text.push('\n');
         }
     }
+    ctx.copy_text(text);
+}
+
+/// Match code-editor line-cut semantics: with no selection, Ctrl+X puts the
+/// complete logical line plus a line break on the clipboard before removing
+/// that paragraph from the document.
+fn copy_current_line(editor: &Editor, ctx: &Context) {
+    let Some(paragraph) = editor.doc.paragraph(editor.view.caret.para) else {
+        return;
+    };
+    let mut text = paragraph.text();
+    text.push('\n');
     ctx.copy_text(text);
 }
 
@@ -1715,6 +1740,73 @@ mod tests {
         assert_eq!(text_area_hit, None);
     }
 
+    #[test]
+    fn drag_selection_anchor_uses_mouse_press_origin() {
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        let mut editor = Editor::new();
+        editor.replace_with_plain_text("abcdefghi");
+        let theme = EditorTheme::dark();
+        let mut start = Pos2::ZERO;
+        let mut end = Pos2::ZERO;
+        let mut expected_start = Caret::ZERO;
+        let mut expected_end = Caret::ZERO;
+
+        // Resolve stable screen positions inside `a` and near `f` from the
+        // same shaped galley used by production hit-testing.
+        let _ = ctx.run(editor_test_input(Vec::new()), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let layouts = layout_document(&mut editor, ui, rect);
+                let entry = &layouts[0];
+                let row = entry.galley.rows.first().expect("shaped text row");
+                let x0 = entry.galley.pos_from_ccursor(CCursor::new(0)).left();
+                let x1 = entry.galley.pos_from_ccursor(CCursor::new(1)).left();
+                let x6 = entry.galley.pos_from_ccursor(CCursor::new(6)).left();
+                let y = entry.text_origin.y + (row.min_y() + row.max_y()) * 0.5;
+                start = Pos2::new(entry.text_origin.x + x0 + (x1 - x0) * 0.2, y);
+                end = Pos2::new(entry.text_origin.x + x6, y);
+                expected_start = hit_test(&editor, &layouts, start);
+                expected_end = hit_test(&editor, &layouts, end);
+                // Register the interactive editor rect for the following
+                // pointer frames; egui resolves interaction ownership from
+                // widget geometry retained across frames.
+                paint(&mut editor, ui, &theme);
+            });
+        });
+        assert_eq!(expected_start, Caret { para: 0, offset: 0 });
+        assert!(expected_end.offset > expected_start.offset);
+
+        // Pressing alone remains a potential click. Moving far enough on the
+        // next frame starts the drag; the selection must still anchor at the
+        // original press position rather than this later pointer position.
+        let press = vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        let _ = ctx.run(editor_test_input(press), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint(&mut editor, ui, &theme);
+            });
+        });
+        let _ = ctx.run(
+            editor_test_input(vec![egui::Event::PointerMoved(end)]),
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint(&mut editor, ui, &theme);
+                });
+            },
+        );
+
+        assert_eq!(editor.selection().anchor, expected_start);
+        assert_eq!(editor.selection().caret, expected_end);
+    }
+
     fn editor_test_input(events: Vec<egui::Event>) -> egui::RawInput {
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
@@ -1970,10 +2062,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_selection_cut_does_not_backspace() {
+    fn empty_selection_ctrl_x_copies_and_deletes_the_current_line() {
         let ctx = Context::default();
         let mut editor = Editor::new();
-        editor.insert_text("abc");
+        editor.replace_with_plain_text("one\ntwo\nthree");
+        editor.move_caret_internal(Caret { para: 1, offset: 1 }, false);
         ctx.input_mut(|input| {
             input.events.push(egui::Event::Key {
                 key: Key::X,
@@ -1984,7 +2077,13 @@ mod tests {
             });
         });
         handle_keyboard(&mut editor, &ctx, &[]);
-        assert_eq!(editor.doc.to_plain_text(), "abc");
+
+        assert_eq!(ctx.output(|output| output.copied_text.clone()), "two\n");
+        assert_eq!(editor.doc.to_plain_text(), "one\nthree");
+        assert_eq!(editor.caret(), Caret { para: 1, offset: 1 });
+
+        editor.undo();
+        assert_eq!(editor.doc.to_plain_text(), "one\ntwo\nthree");
     }
 
     #[test]
@@ -2038,6 +2137,65 @@ mod tests {
         handle_keyboard(&mut editor, &ctx, &[]);
         assert_eq!(editor.doc.paragraph(0).unwrap().style.indent, 0);
         assert_eq!(editor.doc.paragraph(1).unwrap().style.indent, 0);
+    }
+
+    #[test]
+    fn shift_tab_removes_leading_spaces_from_selected_lines() {
+        let mut editor = Editor::new();
+        editor.replace_with_plain_text("      one\n  two\nthree");
+        editor.view.selection = Selection {
+            anchor: Caret { para: 0, offset: 6 },
+            caret: Caret { para: 2, offset: 0 },
+        };
+        editor.view.caret = editor.view.selection.caret;
+
+        let ctx = Context::default();
+        ctx.input_mut(|input| {
+            input.events.push(egui::Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::SHIFT,
+            });
+        });
+        handle_keyboard(&mut editor, &ctx, &[]);
+
+        assert_eq!(editor.doc.to_plain_text(), "    one\ntwo\nthree");
+        assert_eq!(editor.selection().anchor, Caret { para: 0, offset: 4 });
+        assert_eq!(editor.selection().caret, Caret { para: 2, offset: 0 });
+
+        editor.undo();
+        assert_eq!(editor.doc.to_plain_text(), "      one\n  two\nthree");
+    }
+
+    #[test]
+    fn three_hyphens_then_enter_inserts_a_divider() {
+        let mut editor = Editor::new();
+        editor.insert_text("---");
+        let ctx = Context::default();
+        ctx.input_mut(|input| {
+            input.events.push(egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+        });
+
+        handle_keyboard(&mut editor, &ctx, &[]);
+
+        assert_eq!(editor.doc.paragraph_count(), 2);
+        assert!(matches!(
+            editor.doc.paragraph(0).unwrap().style.kind,
+            ParagraphKind::Divider
+        ));
+        assert_eq!(editor.doc.paragraph(0).unwrap().char_len(), 0);
+        assert_eq!(editor.caret(), Caret { para: 1, offset: 0 });
+
+        editor.undo();
+        assert_eq!(editor.doc.to_plain_text(), "---");
     }
 
     #[test]

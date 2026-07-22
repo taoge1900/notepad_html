@@ -1,4 +1,4 @@
-//! notepad5 — an extremely high-performance, GPU-accelerated WYSIWYG notes editor.
+//! notepad_html — an extremely high-performance, GPU-accelerated WYSIWYG notes editor.
 //!
 //! Entry point: configures the eframe window and launches the egui app.
 
@@ -32,7 +32,7 @@ fn main() -> eframe::Result {
     let initial_file = args.get(1).map(std::path::PathBuf::from);
 
     let viewport = egui::ViewportBuilder::default()
-        .with_title("notepad5")
+        .with_title("notepad_html")
         .with_inner_size([1100.0, 760.0])
         .with_min_inner_size([480.0, 360.0])
         .with_icon(std::sync::Arc::new(load_icon()));
@@ -44,7 +44,7 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "notepad5",
+        "notepad_html",
         options,
         Box::new(move |cc| {
             // Install custom fonts once at creation, before the first frame.
@@ -53,7 +53,7 @@ fn main() -> eframe::Result {
             visuals.panel_fill = egui::Color32::from_rgb(0x25, 0x25, 0x25);
             visuals.window_fill = egui::Color32::from_rgb(0x2A, 0x2A, 0x2A);
             cc.egui_ctx.set_visuals(visuals);
-            Ok(Box::new(app::Notepad5App::new(initial_file)))
+            Ok(Box::new(app::NotepadHtmlApp::new(initial_file)))
         }),
     )
 }

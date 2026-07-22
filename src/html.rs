@@ -21,7 +21,7 @@ pub fn export_html(doc: &Document) -> String {
     let mut out = String::new();
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n");
     out.push_str("<meta charset=\"utf-8\">\n");
-    out.push_str("<meta name=\"generator\" content=\"notepad5\">\n");
+    out.push_str("<meta name=\"generator\" content=\"notepad_html\">\n");
     out.push_str("<title>");
     out.push_str(&html_escape(&doc_title(doc)));
     out.push_str("</title>\n");

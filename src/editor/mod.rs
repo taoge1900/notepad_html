@@ -18,6 +18,8 @@ pub use view::{EditorTheme, ViewState};
 use crate::doc::{Align, Caret, Document, ParagraphKind, Selection, TextStyle};
 use egui::{Color32, FontFamily, Ui};
 
+const EDITOR_TAB_WIDTH: usize = 4;
+
 /// The editor widget. Owns document + view + interaction state.
 pub struct Editor {
     pub doc: Document,
@@ -107,6 +109,37 @@ impl Editor {
         }
         self.view.blink_reset();
         self.view.ensure_visible = true;
+    }
+
+    /// Insert a normal newline, except for the compact `---` divider shortcut.
+    /// The shortcut is intentionally exact and only applies to an unselected
+    /// body paragraph with the caret at its end, avoiding surprising changes
+    /// inside headings, lists, or longer text.
+    pub fn insert_newline(&mut self) {
+        let selection = self.view.selection;
+        let convert_to_divider = selection.is_empty()
+            && self
+                .doc
+                .paragraph(selection.caret.para)
+                .is_some_and(|paragraph| {
+                    matches!(paragraph.style.kind, ParagraphKind::Body)
+                        && selection.caret.offset == paragraph.char_len()
+                        && paragraph.char_len() == 3
+                        && paragraph
+                            .runs
+                            .iter()
+                            .flat_map(|run| run.text.chars())
+                            .eq("---".chars())
+                });
+
+        if convert_to_divider {
+            let caret = self
+                .doc
+                .convert_paragraph_to_divider(selection.caret.para, selection.caret);
+            self.finish_block_command(Selection::caret_only(caret));
+        } else {
+            self.insert_text("\n");
+        }
     }
 
     /// Recompute the carry style (`last_style`) from the runs surrounding the
@@ -345,7 +378,10 @@ impl Editor {
     }
 
     pub fn list_outdent(&mut self) {
-        self.doc.adjust_paragraph_indent(self.view.selection, -1);
+        let selection = self
+            .doc
+            .outdent_paragraphs(self.view.selection, EDITOR_TAB_WIDTH);
+        self.finish_block_command(selection);
     }
 
     pub fn move_selected_lines(&mut self, direction: i8) {

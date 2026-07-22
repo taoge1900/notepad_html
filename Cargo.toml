@@ -3,7 +3,7 @@ name = "notepad_html"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
-authors = ["notepad5"]
+authors = ["notepad_html"]
 description = "An extremely high-performance, GPU-accelerated WYSIWYG notes editor"
 license = "MIT"
 

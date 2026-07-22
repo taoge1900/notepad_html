@@ -1,4 +1,4 @@
-//! The notepad5 application: eframe::App with toolbar, top bar, status bar,
+//! The notepad_html application: eframe::App with toolbar, top bar, status bar,
 //! file open/save (HTML + plain text), and a formatting palette.
 
 use crate::doc::ParagraphKind;
@@ -7,7 +7,8 @@ use crate::encoding;
 use crate::html;
 use crate::workspace::{NoteEntry, Workspace};
 use egui::{
-    Color32, EventFilter, FontId, Key, Layout, Modifiers, RichText, TextStyle, Ui, ViewportCommand,
+    Color32, EventFilter, FontId, Key, Layout, Modifiers, PointerButton, RichText, TextStyle, Ui,
+    ViewportCommand,
 };
 use rfd::FileDialog;
 use std::borrow::Cow;
@@ -19,6 +20,19 @@ use std::time::{Duration, Instant};
 const SIDEBAR_NOTE_ROW_HEIGHT: f32 = 26.0;
 const FORMAT_BUTTON_SIZE: [f32; 2] = [28.0, 24.0];
 const COLOR_ARROW_BUTTON_SIZE: [f32; 2] = [20.0, 24.0];
+const AUTOSAVE_DELAY: Duration = Duration::from_secs(2);
+const APP_STORAGE_NAME: &str = "notepad_html";
+const DEFAULT_NOTES_FOLDER_NAME: &str = "notepad_html";
+// Read-only migration identifiers for builds released under the former name.
+// New files and settings are never written to either legacy location.
+const LEGACY_APP_STORAGE_NAME: &str = "notepad5";
+const LEGACY_DEFAULT_NOTES_FOLDER_NAME: &str = "Notepad5";
+const CONFIG_PATH_FILES: [&str; 4] = [
+    "last_workspace_folder.txt",
+    "last_dialog_folder.txt",
+    "last_note.txt",
+    "last_folder.txt",
+];
 
 /// File kind currently loaded.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,7 +49,7 @@ enum LineEnding {
     Cr,
 }
 
-pub struct Notepad5App {
+pub struct NotepadHtmlApp {
     pub editor: Editor,
     theme: EditorTheme,
     path: Option<PathBuf>,
@@ -72,14 +86,18 @@ pub struct Notepad5App {
     /// A stable path, rather than a row index, keeps keyboard focus attached to
     /// the same note when autosave re-sorts the workspace by modified time.
     sidebar_focus_request: Option<PathBuf>,
+    /// Screen-space anchor captured when a mouse text selection is completed.
+    /// Keeping it fixed makes the floating formatting controls easy to click;
+    /// following the live pointer would make the toolbar run away from it.
+    selection_toolbar_anchor: Option<egui::Pos2>,
 }
 
-impl Notepad5App {
+impl NotepadHtmlApp {
     pub fn new(initial: Option<PathBuf>) -> Self {
         let mut app = Self::blank();
         // Always start with a usable notes workspace. Prefer the last valid
         // Windows folder; on first launch (or after an obsolete WSL folder was
-        // remembered), create and open Documents/Notepad5 automatically.
+        // remembered), create and open Documents/notepad_html automatically.
         // Opening an explicit file still keeps that startup workspace in the
         // sidebar without replacing the requested document.
         app.initialize_startup_workspace(initial.is_none());
@@ -160,6 +178,7 @@ impl Notepad5App {
             cached_char_generation: u64::MAX,
             cached_total_chars: 0,
             sidebar_focus_request: None,
+            selection_toolbar_anchor: None,
         }
     }
 
@@ -201,7 +220,7 @@ impl Notepad5App {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "Untitled".to_string());
         let dot = if self.editor.doc.dirty() { " •" } else { "" };
-        format!("notepad5 — {}{}", name, dot)
+        format!("notepad_html — {}{}", name, dot)
     }
 
     fn new_doc(&mut self) {
@@ -418,7 +437,7 @@ impl Notepad5App {
 
     /// Resolve the destination for an automatically named note. A selected
     /// workspace is authoritative; otherwise create a visible per-user
-    /// `Documents/Notepad5` workspace and remember it for future launches.
+    /// `Documents/notepad_html` workspace and remember it for future launches.
     fn ensure_auto_save_folder(&mut self) -> std::io::Result<PathBuf> {
         if let Some(root) = self.workspace.root.clone() {
             if !is_wsl_path(&root) {
@@ -741,7 +760,7 @@ impl Notepad5App {
     }
 }
 
-impl eframe::App for Notepad5App {
+impl eframe::App for NotepadHtmlApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_close_request(ctx);
 
@@ -759,12 +778,6 @@ impl eframe::App for Notepad5App {
         // --- Handle drag-and-dropped folders/files ---
         self.handle_dropped_files(ctx);
 
-        let gen = self.editor.doc.generation();
-        if gen != self.cached_char_generation {
-            self.cached_total_chars = self.editor.doc.total_chars();
-            self.cached_char_generation = gen;
-        }
-
         egui::TopBottomPanel::top("top_bar")
             .exact_height(32.0)
             .show(ctx, |ui| {
@@ -776,18 +789,6 @@ impl eframe::App for Notepad5App {
             ui.set_min_height(24.0);
             self.status_bar(ui);
         });
-
-        // --- Track edits via document generation ---
-        // If the document generation advanced since last frame, the user edited
-        // something: record the time so the 2s-idle autosave timer can fire.
-        if gen != self.last_tracked_generation {
-            // Only treat it as an edit if it diverges from the last saved gen,
-            // so loading/clean doesn't spuriously arm the timer.
-            if gen != self.last_saved_generation {
-                self.last_edit_time = Some(Instant::now());
-            }
-            self.last_tracked_generation = gen;
-        }
 
         // --- Sidebar (notes workspace) ---
         if self.show_sidebar {
@@ -801,6 +802,18 @@ impl eframe::App for Notepad5App {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let resp = self.editor.show(ui, &self.theme);
+            if resp.drag_started_by(PointerButton::Primary) {
+                self.selection_toolbar_anchor = None;
+            }
+            if (resp.drag_stopped_by(PointerButton::Primary)
+                || resp.double_clicked()
+                || resp.triple_clicked())
+                && !self.editor.selection().is_empty()
+            {
+                self.selection_toolbar_anchor = ctx
+                    .input(|input| input.pointer.latest_pos())
+                    .map(|position| position + egui::vec2(12.0, 16.0));
+            }
             // Clicking the editor clears flash.
             if resp.clicked() {
                 self.flash = None;
@@ -811,11 +824,35 @@ impl eframe::App for Notepad5App {
             }
         });
 
+        // A collapsed selection has nothing to format. Escape also provides a
+        // predictable way to dismiss the overlay without changing the text.
+        if self.editor.selection().is_empty() || ctx.input(|input| input.key_pressed(Key::Escape)) {
+            self.selection_toolbar_anchor = None;
+        }
+        self.selection_toolbar(ctx);
+
+        // Track after every editor and toolbar surface has run. Formatting
+        // controls can mutate the document while the editor is unfocused, so
+        // sampling generation before the toolbar caused autosave to stall.
+        self.track_document_changes();
+
         // --- Autosave: 2s after the last edit ---
-        if let Some(t) = self.last_edit_time {
-            if self.editor.doc.dirty() && t.elapsed() >= Duration::from_secs(2) {
+        if !self.editor.doc.dirty() {
+            self.last_edit_time = None;
+        } else if let Some(t) = self.last_edit_time {
+            let remaining = AUTOSAVE_DELAY.saturating_sub(t.elapsed());
+            if remaining.is_zero() {
                 let saved = self.save_current_auto();
                 self.last_edit_time = if saved { None } else { Some(Instant::now()) };
+                if saved {
+                    // Saving happens after the status bar is painted. Wake one
+                    // final frame so "Modified" immediately becomes "Saved".
+                    ctx.request_repaint();
+                }
+            } else {
+                // eframe is reactive. Toolbar clicks remove editor focus, so
+                // explicitly wake the UI when the idle-save deadline arrives.
+                ctx.request_repaint_after(remaining);
             }
         }
 
@@ -834,7 +871,130 @@ impl eframe::App for Notepad5App {
     }
 }
 
-impl Notepad5App {
+impl NotepadHtmlApp {
+    fn track_document_changes(&mut self) {
+        let generation = self.editor.doc.generation();
+        if generation != self.cached_char_generation {
+            self.cached_total_chars = self.editor.doc.total_chars();
+            self.cached_char_generation = generation;
+        }
+        if generation == self.last_tracked_generation {
+            return;
+        }
+
+        // Only arm autosave when the current state differs from disk. Loading
+        // and marking a document clean also advance state, but are not edits.
+        if generation != self.last_saved_generation {
+            self.last_edit_time = Some(Instant::now());
+        }
+        self.last_tracked_generation = generation;
+    }
+
+    fn selection_toolbar(&mut self, ctx: &egui::Context) {
+        let Some(anchor) = self.selection_toolbar_anchor else {
+            return;
+        };
+
+        egui::Area::new(egui::Id::new("selection_format_toolbar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor)
+            .movable(false)
+            .constrain(true)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .inner_margin(egui::Margin::symmetric(5.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.horizontal(|ui| self.inline_style_controls(ui));
+                    });
+            });
+    }
+
+    /// Shared inline-format surface used by the fixed toolbar and the compact
+    /// selection popup. One command path keeps toggle and color semantics
+    /// identical regardless of where the user invokes them.
+    fn inline_style_controls(&mut self, ui: &mut Ui) {
+        if ui
+            .add_sized(
+                FORMAT_BUTTON_SIZE,
+                egui::Button::new(RichText::new("B").strong()),
+            )
+            .on_hover_text("Bold (Ctrl+B)")
+            .clicked()
+        {
+            self.editor.toggle_bold();
+        }
+        if ui
+            .add_sized(
+                FORMAT_BUTTON_SIZE,
+                egui::Button::new(RichText::new("I").italics()),
+            )
+            .on_hover_text("Italic (Ctrl+I)")
+            .clicked()
+        {
+            self.editor.toggle_italic();
+        }
+        if ui
+            .add_sized(
+                FORMAT_BUTTON_SIZE,
+                egui::Button::new(RichText::new("U").underline()),
+            )
+            .on_hover_text("Underline (Ctrl+U)")
+            .clicked()
+        {
+            self.editor.toggle_underline();
+        }
+        if ui
+            .add_sized(
+                FORMAT_BUTTON_SIZE,
+                egui::Button::new(RichText::new("S").strikethrough()),
+            )
+            .on_hover_text("Strikethrough")
+            .clicked()
+        {
+            self.editor.toggle_strikethrough();
+        }
+
+        ui.separator();
+
+        let (apply_font_color, font_color_changed, clear_font_color) = split_color_button(
+            ui,
+            &mut self.font_color,
+            "A",
+            "Apply current text color",
+            "Choose text color",
+            "Default text color",
+        );
+        if apply_font_color {
+            self.editor.toggle_color(self.font_color);
+        }
+        if font_color_changed {
+            self.editor.set_color(self.font_color);
+        }
+        if clear_font_color {
+            self.editor.clear_color();
+        }
+
+        let (apply_highlight, highlight_changed, clear_highlight) = split_color_button(
+            ui,
+            &mut self.highlight,
+            "H",
+            "Apply current highlight color",
+            "Choose highlight color",
+            "No highlight",
+        );
+        if apply_highlight {
+            self.editor.toggle_highlight(self.highlight);
+        }
+        if highlight_changed {
+            self.editor.set_highlight(self.highlight);
+        }
+        if clear_highlight {
+            self.editor.clear_highlight();
+        }
+    }
+
     fn toolbar(&mut self, ui: &mut Ui) {
         let mut new_note = false;
         let mut open_file = false;
@@ -875,76 +1035,7 @@ impl Notepad5App {
             ui.separator();
 
             // --- Inline format group ---
-            let b = ui.add_sized(
-                FORMAT_BUTTON_SIZE,
-                egui::Button::new(RichText::new("B").strong()),
-            );
-            if b.clicked() {
-                self.editor.toggle_bold();
-            }
-            let i = ui.add_sized(
-                FORMAT_BUTTON_SIZE,
-                egui::Button::new(RichText::new("I").italics()),
-            );
-            if i.clicked() {
-                self.editor.toggle_italic();
-            }
-            if ui
-                .add_sized(
-                    FORMAT_BUTTON_SIZE,
-                    egui::Button::new(RichText::new("U").underline()),
-                )
-                .clicked()
-            {
-                self.editor.toggle_underline();
-            }
-            if ui
-                .add_sized(
-                    FORMAT_BUTTON_SIZE,
-                    egui::Button::new(RichText::new("S").strikethrough()),
-                )
-                .clicked()
-            {
-                self.editor.toggle_strikethrough();
-            }
-
-            ui.separator();
-
-            // --- Color group ---
-            let (apply_font_color, font_color_changed, clear_font_color) = split_color_button(
-                ui,
-                &mut self.font_color,
-                "A",
-                "Apply current text color",
-                "Choose text color",
-                "Default text color",
-            );
-            if apply_font_color {
-                self.editor.toggle_color(self.font_color);
-            }
-            if font_color_changed {
-                self.editor.set_color(self.font_color);
-            }
-            if clear_font_color {
-                self.editor.clear_color();
-            }
-            let (apply_highlight, highlight_changed, clear_highlight) = split_color_button(
-                ui,
-                &mut self.highlight,
-                "H",
-                "Apply current highlight color",
-                "Choose highlight color",
-                "No highlight",
-            );
-            if apply_highlight {
-                self.editor.toggle_highlight(self.highlight);
-            }
-            if highlight_changed {
-                self.editor.set_highlight(self.highlight);
-            }
-            if clear_highlight {
-                self.editor.clear_highlight();
-            }
+            self.inline_style_controls(ui);
 
             ui.separator();
 
@@ -1044,7 +1135,7 @@ impl Notepad5App {
                         ui.close_menu();
                     }
                     ui.separator();
-                    if ui.button("About notepad5").clicked() {
+                    if ui.button("About notepad_html").clicked() {
                         show_about = true;
                         ui.close_menu();
                     }
@@ -1120,7 +1211,7 @@ impl Notepad5App {
     fn about_modal(&mut self, ctx: &egui::Context) {
         let mut open = self.show_about;
         let mut close_clicked = false;
-        egui::Window::new("About notepad5")
+        egui::Window::new("About notepad_html")
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
@@ -1128,7 +1219,7 @@ impl Notepad5App {
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(6.0);
-                    ui.heading("notepad5");
+                    ui.heading("notepad_html");
                     ui.label("A GPU-accelerated WYSIWYG notes editor.");
                     ui.label("Saves beautiful, self-contained HTML notes.");
                     ui.add_space(8.0);
@@ -1827,41 +1918,159 @@ fn encode_line_endings(text: &str, ending: LineEnding) -> Cow<'_, str> {
 // notepad4 keeps a Notes directory always available; we instead remember the
 // last folder the user opened and restore it on the next launch so the sidebar
 // (and quick-note workflow) is immediately usable again. No extra dependency:
-// we store a single line in `<config_dir>/notepad5/last_folder.txt`.
+// we store one path per file in `<config_dir>/notepad_html/`.
 
-/// Resolve the per-user config directory for notepad5, creating it if needed.
-fn config_dir() -> Option<PathBuf> {
-    let base = if cfg!(target_os = "windows") {
-        std::env::var_os("APPDATA").map(PathBuf::from)
+fn env_absolute_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+fn config_base_dirs() -> Vec<PathBuf> {
+    if cfg!(target_os = "windows") {
+        let mut dirs = Vec::with_capacity(2);
+        if let Some(app_data) = env_absolute_path("APPDATA") {
+            dirs.push(app_data);
+        }
+        if let Some(home) = env_absolute_path("USERPROFILE") {
+            let fallback = home.join("AppData").join("Roaming");
+            if !dirs.iter().any(|dir| migration_paths_equal(dir, &fallback)) {
+                dirs.push(fallback);
+            }
+        }
+        dirs
     } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
+        env_absolute_path("HOME")
+            .map(|home| vec![home.join("Library/Application Support")])
+            .unwrap_or_default()
     } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-    };
-    let dir = base?.join("notepad5");
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir)
+        env_absolute_path("XDG_CONFIG_HOME")
+            .or_else(|| env_absolute_path("HOME").map(|home| home.join(".config")))
+            .into_iter()
+            .collect()
+    }
+}
+
+/// Resolve the per-user config directory, copying missing settings from the
+/// legacy product directory once. The old directory is retained as a backup.
+fn config_dir() -> Option<PathBuf> {
+    for base in config_base_dirs() {
+        let dir = base.join(APP_STORAGE_NAME);
+        if std::fs::create_dir_all(&dir).is_ok() {
+            copy_legacy_config_files(&base.join(LEGACY_APP_STORAGE_NAME), &dir);
+            return Some(dir);
+        }
+    }
+    None
+}
+
+fn copy_legacy_config_files(legacy: &Path, current: &Path) {
+    if !legacy.is_dir() {
+        return;
+    }
+    for name in CONFIG_PATH_FILES {
+        let source = legacy.join(name);
+        let destination = current.join(name);
+        if source.is_file() && !destination.exists() {
+            let _ = std::fs::copy(source, destination);
+        }
+    }
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "windows") {
+        env_absolute_path("USERPROFILE")
+    } else {
+        env_absolute_path("HOME")
+    }
+}
+
+fn default_notes_roots() -> Option<(PathBuf, PathBuf)> {
+    let documents = user_home_dir()
+        .filter(|path| !is_wsl_path(path))?
+        .join("Documents");
+    Some((
+        documents.join(LEGACY_DEFAULT_NOTES_FOLDER_NAME),
+        documents.join(DEFAULT_NOTES_FOLDER_NAME),
+    ))
 }
 
 /// A visible fallback workspace used only when the user has never selected a
 /// notes folder. Keeping generated notes under Documents makes automatic
 /// saving discoverable instead of burying user content beside app settings.
 fn default_notes_folder() -> std::io::Result<PathBuf> {
-    let home = if cfg!(target_os = "windows") {
-        std::env::var_os("USERPROFILE").map(PathBuf::from)
-    } else {
-        std::env::var_os("HOME").map(PathBuf::from)
-    };
-    let root = match home.filter(|path| !is_wsl_path(path)) {
-        Some(home) => home.join("Documents").join("Notepad5"),
+    let root = match default_notes_roots() {
+        Some((legacy, current)) => {
+            copy_legacy_note_files(&legacy, &current)?;
+            current
+        }
         None => config_dir()
             .map(|dir| dir.join("Notes"))
             .ok_or_else(|| std::io::Error::other("no per-user notes directory is available"))?,
     };
     std::fs::create_dir_all(&root)?;
     Ok(root)
+}
+
+/// Copy regular files that do not already exist in the new default workspace.
+/// This is deliberately non-destructive: the former directory stays available
+/// as a backup, and an existing destination note is never overwritten.
+fn copy_legacy_note_files(legacy: &Path, current: &Path) -> std::io::Result<()> {
+    if !legacy.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(current)?;
+    for entry in std::fs::read_dir(legacy)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let destination = current.join(entry.file_name());
+        if !destination.exists() {
+            std::fs::copy(entry.path(), destination)?;
+        }
+    }
+    Ok(())
+}
+
+fn migration_paths_equal(left: &Path, right: &Path) -> bool {
+    if cfg!(target_os = "windows") {
+        left.to_string_lossy()
+            .replace('/', "\\")
+            .eq_ignore_ascii_case(&right.to_string_lossy().replace('/', "\\"))
+    } else {
+        left == right
+    }
+}
+
+/// Map the former default workspace (or a file directly inside it) into the
+/// new one after copying its contents. Custom user-selected folders are left
+/// untouched even if their names happen to contain the old product name.
+fn remap_legacy_default_path(path: PathBuf) -> PathBuf {
+    let Some((legacy, current)) = default_notes_roots() else {
+        return path;
+    };
+    let maps_root = migration_paths_equal(&path, &legacy);
+    let maps_child = path
+        .parent()
+        .is_some_and(|parent| migration_paths_equal(parent, &legacy));
+    if !maps_root && !maps_child {
+        return path;
+    }
+    if copy_legacy_note_files(&legacy, &current).is_err() {
+        return path;
+    }
+    if maps_root {
+        current
+    } else {
+        if let Some(name) = path.file_name() {
+            let mapped = current.join(name);
+            if mapped.exists() {
+                return mapped;
+            }
+        }
+        path
+    }
 }
 
 /// WSL paths are useful for development, but they are a surprising and fragile
@@ -1902,7 +2111,9 @@ fn save_config_path(_name: &str, _path: &Path) {}
 fn load_last_workspace_folder() -> Option<PathBuf> {
     load_config_path("last_workspace_folder.txt")
         .or_else(|| load_config_path("last_folder.txt"))
-        .filter(|path| path.is_dir() && !is_wsl_path(path))
+        .filter(|path| !is_wsl_path(path))
+        .map(remap_legacy_default_path)
+        .filter(|path| path.is_dir())
 }
 
 fn save_last_workspace_folder(folder: &Path) {
@@ -1910,7 +2121,9 @@ fn save_last_workspace_folder(folder: &Path) {
 }
 
 fn load_last_dialog_folder() -> Option<PathBuf> {
-    load_config_path("last_dialog_folder.txt").filter(|path| path.is_dir())
+    load_config_path("last_dialog_folder.txt")
+        .map(remap_legacy_default_path)
+        .filter(|path| path.is_dir())
 }
 
 fn save_last_dialog_folder(folder: &Path) {
@@ -1918,7 +2131,9 @@ fn save_last_dialog_folder(folder: &Path) {
 }
 
 fn load_last_note() -> Option<PathBuf> {
-    load_config_path("last_note.txt").filter(|path| path.is_file())
+    load_config_path("last_note.txt")
+        .map(remap_legacy_default_path)
+        .filter(|path| path.is_file())
 }
 
 fn save_last_note(path: &Path) {
@@ -1934,14 +2149,17 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock")
             .as_nanos();
-        std::env::temp_dir().join(format!("notepad5-{label}-{}-{nonce}", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "notepad_html-{label}-{}-{nonce}",
+            std::process::id()
+        ))
     }
 
     #[test]
     fn untitled_document_auto_saves_into_workspace_with_generated_name() {
         let root = unique_test_folder("auto-save");
         std::fs::create_dir_all(&root).expect("create test workspace");
-        let mut app = Notepad5App::blank();
+        let mut app = NotepadHtmlApp::blank();
         assert!(app.workspace.open_folder(root.clone()));
         app.editor.insert_text("自动标题\n正文");
 
@@ -1967,7 +2185,7 @@ mod tests {
     fn startup_opens_an_empty_default_workspace_without_a_picker() {
         let root = unique_test_folder("startup-default");
         std::fs::create_dir_all(&root).expect("create default workspace");
-        let mut app = Notepad5App::blank();
+        let mut app = NotepadHtmlApp::blank();
 
         assert!(app.open_startup_folder(root.clone(), true));
         assert_eq!(app.workspace.root.as_ref(), Some(&root));
@@ -1987,7 +2205,7 @@ mod tests {
         std::fs::write(&first_file, b"<p>first</p>").expect("write first note");
         std::fs::write(&second_file, b"<p>second</p>").expect("write second note");
 
-        let mut app = Notepad5App::blank();
+        let mut app = NotepadHtmlApp::blank();
         assert!(app.workspace.open_folder(root.clone()));
         let first_path = app.workspace.notes[0].path.clone();
         let second_path = app.workspace.notes[1].path.clone();
@@ -2052,6 +2270,27 @@ mod tests {
     }
 
     #[test]
+    fn toolbar_only_edit_arms_the_autosave_timer() {
+        let mut app = NotepadHtmlApp::blank();
+        app.editor.replace_with_plain_text("format me");
+        let saved_generation = app.editor.doc.generation();
+        app.last_saved_generation = saved_generation;
+        app.last_tracked_generation = saved_generation;
+        app.cached_char_generation = saved_generation;
+        app.last_edit_time = None;
+
+        app.editor.select_all();
+        app.editor.toggle_bold();
+        assert!(app.editor.doc.dirty());
+        assert!(app.last_edit_time.is_none());
+
+        app.track_document_changes();
+
+        assert!(app.last_edit_time.is_some());
+        assert_eq!(app.last_tracked_generation, app.editor.doc.generation());
+    }
+
+    #[test]
     fn native_windows_paths_are_not_mistaken_for_wsl_paths() {
         assert!(is_wsl_path(Path::new(
             r"\\wsl.localhost\Ubuntu\home\user\notes"
@@ -2060,8 +2299,53 @@ mod tests {
         assert!(is_wsl_path(Path::new("/mnt/d/notes")));
         assert!(is_wsl_path(Path::new("/home/user/notes")));
         assert!(!is_wsl_path(Path::new(
-            r"C:\Users\Administrator\Documents\Notepad5"
+            r"C:\Users\Administrator\Documents\notepad_html"
         )));
         assert!(!is_wsl_path(Path::new(r"D:\Notes")));
+    }
+
+    #[test]
+    fn legacy_notes_are_copied_without_overwriting_or_deleting_source() {
+        let root = unique_test_folder("legacy-notes-migration");
+        let legacy = root.join("legacy");
+        let current = root.join("current");
+        std::fs::create_dir_all(&legacy).expect("create legacy notes folder");
+        std::fs::create_dir_all(&current).expect("create current notes folder");
+
+        let copied_source = legacy.join("copied.html");
+        let shared_source = legacy.join("shared.html");
+        let shared_destination = current.join("shared.html");
+        std::fs::write(&copied_source, "legacy-only").expect("write legacy-only note");
+        std::fs::write(&shared_source, "legacy-version").expect("write legacy shared note");
+        std::fs::write(&shared_destination, "current-version").expect("write current shared note");
+
+        copy_legacy_note_files(&legacy, &current).expect("migrate legacy notes");
+
+        assert_eq!(
+            std::fs::read_to_string(current.join("copied.html")).expect("read copied note"),
+            "legacy-only"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&shared_destination).expect("read preserved current note"),
+            "current-version"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&shared_source).expect("read retained legacy note"),
+            "legacy-version"
+        );
+
+        std::fs::remove_dir_all(root).expect("remove migration test folder");
+    }
+
+    #[test]
+    fn legacy_path_comparison_matches_windows_case_insensitively() {
+        let mixed_case = PathBuf::from(format!(
+            r"C:\Users\Administrator\Documents\{LEGACY_DEFAULT_NOTES_FOLDER_NAME}"
+        ));
+        let lowercase = PathBuf::from(format!(
+            r"c:/users/administrator/documents/{}",
+            LEGACY_DEFAULT_NOTES_FOLDER_NAME.to_ascii_lowercase()
+        ));
+        assert!(migration_paths_equal(&mixed_case, &lowercase));
     }
 }

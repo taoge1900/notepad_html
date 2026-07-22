@@ -847,6 +847,58 @@ impl Document {
         self.commit();
     }
 
+    /// Outdent every logical line touched by the selection by one editor tab
+    /// stop. Literal leading spaces/tabs take priority so pasted or imported
+    /// indented text behaves like it does in a code editor. Lines without
+    /// leading whitespace fall back to their structural paragraph/list indent.
+    /// The returned selection accounts for any removed characters.
+    pub fn outdent_paragraphs(&mut self, sel: Selection, tab_width: usize) -> Selection {
+        let (start, end) = self.selected_paragraph_range(sel);
+        let tab_width = tab_width.max(1);
+        let would_change = self.paragraphs[start..=end].iter().any(|paragraph| {
+            leading_outdent_range(paragraph, tab_width).is_some()
+                || paragraph_indent_level(paragraph) > 0
+        });
+        if !would_change {
+            return sel;
+        }
+
+        self.begin_edit(sel.caret);
+        let mut adjusted = sel;
+        for paragraph_index in start..=end {
+            let removal = leading_outdent_range(&self.paragraphs[paragraph_index], tab_width);
+            if let Some((offset, len)) = removal {
+                remove_chars_in_paragraph(&mut self.paragraphs[paragraph_index], offset, len);
+                adjusted.anchor =
+                    shift_caret_after_removal(adjusted.anchor, paragraph_index, offset, len);
+                adjusted.caret =
+                    shift_caret_after_removal(adjusted.caret, paragraph_index, offset, len);
+            } else {
+                decrement_paragraph_indent(&mut self.paragraphs[paragraph_index]);
+            }
+        }
+        self.commit();
+        adjusted
+    }
+
+    /// Replace one paragraph with a horizontal divider and append a fresh body
+    /// paragraph for continued typing. The conversion is one undoable edit.
+    pub fn convert_paragraph_to_divider(&mut self, paragraph: usize, caret: Caret) -> Caret {
+        let paragraph = paragraph.min(self.paragraphs.len() - 1);
+        self.begin_edit(caret);
+        let marked = self.paragraphs[paragraph].style.marked;
+        let mut divider = Paragraph::new_body();
+        divider.style.kind = ParagraphKind::Divider;
+        divider.style.marked = marked;
+        self.paragraphs[paragraph] = divider;
+        self.paragraphs.insert(paragraph + 1, Paragraph::new_body());
+        self.commit();
+        Caret {
+            para: paragraph + 1,
+            offset: 0,
+        }
+    }
+
     /// Move the selected paragraph block one line up (`direction < 0`) or down
     /// (`direction > 0`), preserving rich paragraph/run structure.
     pub fn move_selected_paragraphs(&mut self, sel: Selection, direction: i8) -> Selection {
@@ -962,6 +1014,84 @@ fn shift_caret_paragraph(caret: Caret, delta: isize) -> Caret {
     Caret {
         para: caret.para.saturating_add_signed(delta),
         offset: caret.offset,
+    }
+}
+
+fn paragraph_indent_level(paragraph: &Paragraph) -> u8 {
+    match paragraph.style.kind {
+        ParagraphKind::Bullet { level } | ParagraphKind::Numbered { level } => level,
+        _ => paragraph.style.indent,
+    }
+}
+
+fn decrement_paragraph_indent(paragraph: &mut Paragraph) {
+    match &mut paragraph.style.kind {
+        ParagraphKind::Bullet { level } | ParagraphKind::Numbered { level } => {
+            *level = level.saturating_sub(1);
+        }
+        _ => {
+            paragraph.style.indent = paragraph.style.indent.saturating_sub(1);
+        }
+    }
+}
+
+/// Return the character range that removes one visual indentation level from
+/// the end of a paragraph's leading ASCII whitespace. Removing from the end of
+/// the prefix preserves earlier tab stops (six spaces become four, not two).
+fn leading_outdent_range(paragraph: &Paragraph, tab_width: usize) -> Option<(usize, usize)> {
+    let mut leading_chars = 0usize;
+    let mut columns = 0usize;
+    for ch in paragraph.runs.iter().flat_map(|run| run.text.chars()) {
+        match ch {
+            ' ' => columns += 1,
+            '\t' => columns += tab_width - (columns % tab_width),
+            _ => break,
+        }
+        leading_chars += 1;
+    }
+    if leading_chars == 0 {
+        return None;
+    }
+
+    let columns_to_remove = match columns % tab_width {
+        0 => tab_width.min(columns),
+        remainder => remainder,
+    };
+    let target_columns = columns - columns_to_remove;
+    let mut target_chars = 0usize;
+    let mut current_columns = 0usize;
+    for ch in paragraph
+        .runs
+        .iter()
+        .flat_map(|run| run.text.chars())
+        .take(leading_chars)
+    {
+        if current_columns == target_columns {
+            break;
+        }
+        current_columns += match ch {
+            ' ' => 1,
+            '\t' => tab_width - (current_columns % tab_width),
+            _ => 0,
+        };
+        target_chars += 1;
+    }
+
+    Some((target_chars, leading_chars - target_chars))
+}
+
+fn shift_caret_after_removal(caret: Caret, paragraph: usize, start: usize, len: usize) -> Caret {
+    if caret.para != paragraph || caret.offset <= start {
+        return caret;
+    }
+    let end = start + len;
+    Caret {
+        para: caret.para,
+        offset: if caret.offset < end {
+            start
+        } else {
+            caret.offset - len
+        },
     }
 }
 
@@ -1498,6 +1628,60 @@ mod tests {
         d.adjust_paragraph_indent(selection, -1);
         assert_eq!(d.paragraph(0).unwrap().style.indent, 0);
         assert_eq!(d.paragraph(1).unwrap().style.indent, 0);
+    }
+
+    #[test]
+    fn outdent_removes_one_leading_whitespace_level_from_selected_lines() {
+        let original = "      one\n\ttwo\n  three\nfour";
+        let mut d = doc_from_lines(original);
+        let selection = sel2(para(0, 6), para(3, 0));
+
+        let adjusted = d.outdent_paragraphs(selection, 4);
+
+        assert_eq!(d.to_plain_text(), "    one\ntwo\nthree\nfour");
+        assert_eq!(adjusted.anchor, para(0, 4));
+        assert_eq!(adjusted.caret, para(3, 0));
+
+        d.undo_with_caret(adjusted.caret)
+            .expect("outdent should be undoable as one edit");
+        assert_eq!(d.to_plain_text(), original);
+    }
+
+    #[test]
+    fn outdent_falls_back_to_structural_indent_per_line() {
+        let mut d = doc_from_lines("  one\ntwo");
+        d.paragraphs[1].style.indent = 1;
+        let selection = sel2(para(0, 2), para(1, 3));
+
+        let adjusted = d.outdent_paragraphs(selection, 4);
+
+        assert_eq!(d.to_plain_text(), "one\ntwo");
+        assert_eq!(d.paragraphs[1].style.indent, 0);
+        assert_eq!(adjusted.anchor, para(0, 0));
+        assert_eq!(adjusted.caret, para(1, 3));
+    }
+
+    #[test]
+    fn divider_conversion_replaces_marker_text_and_is_undoable() {
+        let mut d = doc_from_lines("---");
+        let caret = d.convert_paragraph_to_divider(0, para(0, 3));
+
+        assert_eq!(caret, para(1, 0));
+        assert_eq!(d.paragraph_count(), 2);
+        assert!(matches!(
+            d.paragraph(0).unwrap().style.kind,
+            ParagraphKind::Divider
+        ));
+        assert_eq!(d.paragraph(0).unwrap().char_len(), 0);
+        assert!(matches!(
+            d.paragraph(1).unwrap().style.kind,
+            ParagraphKind::Body
+        ));
+
+        d.undo_with_caret(caret)
+            .expect("divider conversion should be undoable");
+        assert_eq!(d.to_plain_text(), "---");
+        assert_eq!(d.paragraph_count(), 1);
     }
 
     #[test]
