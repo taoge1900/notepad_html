@@ -9,6 +9,8 @@
 use crate::doc::Document;
 use crate::html;
 use rfd::FileDialog;
+use std::cmp::Ordering;
+use std::fs::DirEntry;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -22,10 +24,15 @@ pub enum NoteKind {
 impl NoteKind {
     /// Infer the kind from a file extension. Returns `None` for unsupported.
     pub fn from_extension(ext: &str) -> Option<Self> {
-        match ext.to_lowercase().as_str() {
-            "html" | "htm" => Some(Self::Html),
-            "txt" | "md" | "log" => Some(Self::Text),
-            _ => None,
+        if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
+            Some(Self::Html)
+        } else if ext.eq_ignore_ascii_case("txt")
+            || ext.eq_ignore_ascii_case("md")
+            || ext.eq_ignore_ascii_case("log")
+        {
+            Some(Self::Text)
+        } else {
+            None
         }
     }
 
@@ -49,21 +56,16 @@ pub struct NoteEntry {
 impl NoteEntry {
     /// Build an entry from a directory path. Skips unsupported extensions.
     pub fn from_path(path: PathBuf) -> Option<Self> {
-        if !path.is_file() {
+        let metadata = std::fs::metadata(&path).ok()?;
+        if !metadata.is_file() {
             return None;
         }
-        let ext = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let kind = NoteKind::from_extension(&ext)?;
+        let kind = NoteKind::from_extension(path.extension()?.to_str()?)?;
         let name = path
             .file_name()
-            .map(|n| n.to_string_lossy().to_string())
+            .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let modified = std::fs::metadata(&path)
-            .ok()
-            .and_then(|m| m.modified().ok());
+        let modified = metadata.modified().ok();
         Some(Self {
             path,
             name,
@@ -71,6 +73,34 @@ impl NoteEntry {
             modified,
         })
     }
+
+    /// Directory scans already have a `DirEntry`; reusing its file type and
+    /// metadata avoids redundant path lookups for every note.
+    fn from_dir_entry(entry: DirEntry) -> Option<Self> {
+        if !entry.file_type().ok()?.is_file() {
+            return None;
+        }
+        let path = entry.path();
+        let kind = NoteKind::from_extension(path.extension()?.to_str()?)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let modified = entry
+            .metadata()
+            .ok()
+            .and_then(|metadata| metadata.modified().ok());
+        Some(Self {
+            path,
+            name,
+            kind,
+            modified,
+        })
+    }
+}
+
+fn note_order(left: &NoteEntry, right: &NoteEntry) -> Ordering {
+    right
+        .modified
+        .cmp(&left.modified)
+        .then_with(|| left.name.cmp(&right.name))
 }
 
 /// A folder of notes.
@@ -103,23 +133,22 @@ impl Workspace {
         if let Some(root) = &self.root {
             if let Ok(rd) = std::fs::read_dir(root) {
                 for entry in rd.flatten() {
-                    let path = entry.path();
-                    if let Some(n) = NoteEntry::from_path(path) {
+                    if let Some(n) = NoteEntry::from_dir_entry(entry) {
                         self.notes.push(n);
                     }
                 }
             }
             // Newest first; entries without mtime sort last.
-            self.notes.sort_by(|a, b| {
-                b.modified
-                    .cmp(&a.modified)
-                    .then_with(|| a.name.cmp(&b.name))
-            });
+            self.notes.sort_unstable_by(note_order);
         }
         self.notes.len()
     }
 
     /// Pick a folder via a native dialog and scan it. Returns true if opened.
+    ///
+    /// Warning: rfd's blocking dialogs run a native modal message pump. Never
+    /// call this on the UI thread (see `app::spawn_dialog` for the threaded
+    /// pattern) — the modal pump re-enters event handling and can deadlock.
     pub fn open_folder_dialog(&mut self) -> bool {
         let mut dialog = FileDialog::new();
         if let Some(root) = &self.root {
@@ -159,15 +188,7 @@ impl Workspace {
             return None;
         }
         let entry = NoteEntry::from_path(path.clone())?;
-        self.notes.push(entry);
-        // Re-sort so the new note lands near the top (newest mtime), then find
-        // our just-added entry by its known path.
-        self.notes.sort_by(|a, b| {
-            b.modified
-                .cmp(&a.modified)
-                .then_with(|| a.name.cmp(&b.name))
-        });
-        self.find_by_path_index(&path)
+        Some(self.insert_sorted(entry))
     }
 
     /// Find the index of the note whose path matches `path`.
@@ -226,11 +247,8 @@ impl Workspace {
                 .and_then(|m| m.modified().ok());
             e.kind = NoteKind::from_extension(&ext).unwrap_or(NoteKind::Html);
         }
-        self.notes.sort_by(|a, b| {
-            b.modified
-                .cmp(&a.modified)
-                .then_with(|| a.name.cmp(&b.name))
-        });
+        let updated = self.notes.remove(idx);
+        self.insert_sorted(updated);
         Some(new_path)
     }
 
@@ -249,13 +267,18 @@ impl Workspace {
         let Some(entry) = NoteEntry::from_path(path.to_path_buf()) else {
             return false;
         };
-        self.notes[index] = entry;
-        self.notes.sort_by(|a, b| {
-            b.modified
-                .cmp(&a.modified)
-                .then_with(|| a.name.cmp(&b.name))
-        });
+        self.notes.remove(index);
+        self.insert_sorted(entry);
         true
+    }
+
+    fn insert_sorted(&mut self, entry: NoteEntry) -> usize {
+        let index = self
+            .notes
+            .binary_search_by(|candidate| note_order(candidate, &entry))
+            .unwrap_or_else(|index| index);
+        self.notes.insert(index, entry);
+        index
     }
 }
 

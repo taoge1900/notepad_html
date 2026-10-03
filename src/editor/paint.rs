@@ -7,14 +7,18 @@
 //! keyboard/text events are routed to [`Editor`](super::Editor) mutation
 //! methods.
 
-use super::{view::ParagraphLayoutCache, Editor, EditorTheme};
+use super::{
+    view::{DocumentLayoutCache, ParaLayoutEntry, ParagraphLayoutCache},
+    Editor, EditorTheme,
+};
 use crate::doc::{Align, Caret, Paragraph, ParagraphKind, Selection};
 use egui::{
     text::{CCursor, LayoutJob, TextFormat, TextWrapping},
     Align2, Color32, Context, EventFilter, FontFamily, FontId, Galley, Key, Modifiers, Painter,
     Pos2, Rect, Response, Sense, Stroke, Ui, Vec2,
 };
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Margin (px) around the editor content inside the visible rect.
 const PADDING: f32 = 18.0;
@@ -41,6 +45,9 @@ pub const BODY_SIZE: f32 = 15.0;
 /// Windows) as fallbacks. Without them, Chinese/Japanese/Korean glyphs either
 /// render as `?` or stay visually regular when Bold is enabled. Loading them
 /// from the OS instead of embedding them keeps the binary small.
+///
+/// Latin/CJK mixed stacks (Segoe UI + YaHei, Consolas + YaHei) share one
+/// baseline via a tweak on the LATIN faces, see [`align_latin_to_cjk_factor`].
 pub fn install_fonts(ctx: &Context) {
     let mut fonts = egui::FontDefinitions::default();
 
@@ -82,69 +89,255 @@ pub fn install_fonts(ctx: &Context) {
         include_bytes!("../../assets/fonts/Consolas-Italic.ttf"),
     );
 
-    // --- CJK fallback: load a system font at runtime (not embedded) ---
+    // --- CJK fallback: load system fonts at runtime (not embedded) ---
     // Microsoft YaHei (msyh.ttc) ships with every Windows install since Vista
     // and covers Simplified Chinese, plus basic CJK. We append it to the END of
     // every font stack so Latin glyphs still come from Segoe/Consolas, and CJK
     // glyphs fall through to YaHei. If the file is missing we just skip it —
     // Latin text still works.
-    let cjk_fallbacks = load_system_cjk_fonts(&mut fonts);
+    let yahei = load_static_font("C:\\Windows\\Fonts\\msyh.ttc");
+    let yahei_bold = load_static_font("C:\\Windows\\Fonts\\msyhbd.ttc");
+    let simsun = load_static_font("C:\\Windows\\Fonts\\simsun.ttc");
+    let simhei = load_static_font("C:\\Windows\\Fonts\\simhei.ttf");
+    let fallback_regular = yahei.or_else(|| {
+        [
+            "C:\\Windows\\Fonts\\msjh.ttc",    // Microsoft JhengHei (Traditional CN)
+            "C:\\Windows\\Fonts\\YuGothR.ttc", // Yu Gothic (JP)
+            "C:\\Windows\\Fonts\\malgun.ttf",  // Malgun Gothic (KR)
+        ]
+        .iter()
+        .find_map(|path| load_static_font(path))
+        .or(simhei)
+        .or(simsun)
+    });
+    let fallback_bold = yahei_bold.or_else(|| {
+        [
+            "C:\\Windows\\Fonts\\msjhbd.ttc",   // Microsoft JhengHei Bold
+            "C:\\Windows\\Fonts\\YuGothB.ttc",  // Yu Gothic Bold
+            "C:\\Windows\\Fonts\\malgunbd.ttf", // Malgun Gothic Bold
+        ]
+        .iter()
+        .find_map(|path| load_static_font(path))
+        .or(simhei)
+    });
+
+    let mut choices = vec![
+        FontChoice {
+            family: FontFamily::Monospace,
+            label: "Consolas (等宽)",
+            short: "Consolas",
+        },
+        FontChoice {
+            family: FontFamily::Proportional,
+            label: "Segoe UI",
+            short: "Segoe UI",
+        },
+    ];
+
+    // Untweaked shared entries: the generic CJK fallback for rare glyphs and
+    // the primary faces of the YaHei choice.
+    let mut system_cjk: Option<(String, Option<String>)> = None;
+    if let Some(regular) = fallback_regular {
+        insert_font_static(&mut fonts, "SystemCJK-Regular", regular);
+        let bold = fallback_bold.map(|bytes| {
+            insert_font_static(&mut fonts, "SystemCJK-Bold", bytes);
+            "SystemCJK-Bold".to_string()
+        });
+        system_cjk = Some(("SystemCJK-Regular".to_string(), bold));
+    }
+
+    // Mixed stacks put the LATIN faces on the CJK baseline (instead of moving
+    // CJK onto the Latin baseline): CJK ink is the tallest, so leaving it
+    // where the row rect already expected it keeps selection/caret bands —
+    // all derived from row rects — covering every glyph.
+    let mono_base = latin_stack_base(
+        &mut fonts,
+        "ConsolasMono",
+        "Consolas",
+        &[
+            ("Regular", include_bytes!("../../assets/fonts/Consolas-Regular.ttf")),
+            ("Bold", include_bytes!("../../assets/fonts/Consolas-Bold.ttf")),
+            ("Italic", include_bytes!("../../assets/fonts/Consolas-Italic.ttf")),
+        ],
+        fallback_regular,
+    );
+    let body_base = latin_stack_base(
+        &mut fonts,
+        "SegoeBody",
+        "SegoeUI",
+        &[
+            ("Regular", include_bytes!("../../assets/fonts/SegoeUI-Regular.ttf")),
+            ("Bold", include_bytes!("../../assets/fonts/SegoeUI-Bold.ttf")),
+            ("Italic", include_bytes!("../../assets/fonts/SegoeUI-Italic.ttf")),
+            (
+                "BoldItalic",
+                include_bytes!("../../assets/fonts/SegoeUI-BoldItalic.ttf"),
+            ),
+        ],
+        fallback_regular,
+    );
 
     // Named families map to a stack (first hit wins), with CJK at the end.
     fonts
         .families
         .entry(FontFamily::Name("Body".into()))
         .or_default()
-        .extend(["SegoeUI-Regular".into(), "SegoeUI-Bold".into()]);
+        .extend([format!("{body_base}-Regular"), format!("{body_base}-Bold")]);
     fonts
         .families
         .entry(FontFamily::Name("BodyBold".into()))
         .or_default()
-        .extend(["SegoeUI-Bold".into(), "SegoeUI-Regular".into()]);
+        .extend([format!("{body_base}-Bold"), format!("{body_base}-Regular")]);
     fonts
         .families
         .entry(FontFamily::Name("BodyItalic".into()))
         .or_default()
-        .extend(["SegoeUI-Italic".into(), "SegoeUI-Regular".into()]);
+        .extend([format!("{body_base}-Italic"), format!("{body_base}-Regular")]);
     fonts
         .families
         .entry(FontFamily::Name("BodyBoldItalic".into()))
         .or_default()
-        .extend(["SegoeUI-BoldItalic".into(), "SegoeUI-Regular".into()]);
+        .extend([
+            format!("{body_base}-BoldItalic"),
+            format!("{body_base}-Regular"),
+        ]);
     fonts
         .families
         .entry(FontFamily::Name("Mono".into()))
         .or_default()
-        .extend(["Consolas-Regular".into(), "Consolas-Bold".into()]);
+        .extend([format!("{mono_base}-Regular"), format!("{mono_base}-Bold")]);
     fonts
         .families
         .entry(FontFamily::Name("MonoBold".into()))
         .or_default()
-        .extend(["Consolas-Bold".into(), "Consolas-Regular".into()]);
+        .extend([format!("{mono_base}-Bold"), format!("{mono_base}-Regular")]);
     fonts
         .families
         .entry(FontFamily::Name("MonoItalic".into()))
         .or_default()
-        .extend(["Consolas-Italic".into(), "Consolas-Regular".into()]);
+        .extend([format!("{mono_base}-Italic"), format!("{mono_base}-Regular")]);
     fonts
         .families
         .entry(FontFamily::Name("MonoBoldItalic".into()))
         .or_default()
-        .extend(["Consolas-Italic".into(), "Consolas-Bold".into()]);
+        .extend([format!("{mono_base}-Italic"), format!("{mono_base}-Bold")]);
+
+    // --- Single-script CJK choices: one font serves Latin and CJK alike, so
+    // both scripts share the same metrics and always sit on one baseline. ---
+    if let Some(simsun) = simsun {
+        insert_font_static(&mut fonts, "SimSun-Regular", simsun);
+        for variant in family_variants("SimSun") {
+            fonts
+                .families
+                .entry(FontFamily::Name(variant.into()))
+                .or_default()
+                .extend(["SimSun-Regular".into()]);
+        }
+        choices.insert(
+            1,
+            FontChoice {
+                family: FontFamily::Name("SimSun".into()),
+                label: "宋体 SimSun (等宽)",
+                short: "宋体",
+            },
+        );
+    }
+    if let Some(simhei) = simhei {
+        insert_font_static(&mut fonts, "SimHei-Regular", simhei);
+        for variant in family_variants("SimHei") {
+            fonts
+                .families
+                .entry(FontFamily::Name(variant.into()))
+                .or_default()
+                .extend(["SimHei-Regular".into()]);
+        }
+        choices.insert(
+            if simsun.is_some() { 2 } else { 1 },
+            FontChoice {
+                family: FontFamily::Name("SimHei".into()),
+                label: "黑体 SimHei",
+                short: "黑体",
+            },
+        );
+    }
+    if let (Some(_), Some(bold_name)) = (
+        yahei,
+        system_cjk.as_ref().and_then(|(_, bold)| bold.as_deref()),
+    ) {
+        for variant in ["YaHei", "YaHeiItalic"] {
+            fonts
+                .families
+                .entry(FontFamily::Name(variant.into()))
+                .or_default()
+                .extend(["SystemCJK-Regular".into()]);
+        }
+        for variant in ["YaHeiBold", "YaHeiBoldItalic"] {
+            fonts
+                .families
+                .entry(FontFamily::Name(variant.into()))
+                .or_default()
+                .extend([bold_name.to_owned(), "SystemCJK-Regular".into()]);
+        }
+        choices.insert(
+            choices.len() - 1,
+            FontChoice {
+                family: FontFamily::Name("YaHei".into()),
+                label: "微软雅黑",
+                short: "雅黑",
+            },
+        );
+    }
 
     // Also make the built-in Proportional/Monospace fall back to our fonts.
     if let Some(v) = fonts.families.get_mut(&FontFamily::Proportional) {
         v.insert(0, "SegoeUI-Regular".into());
     }
     if let Some(v) = fonts.families.get_mut(&FontFamily::Monospace) {
-        v.insert(0, "Consolas-Regular".into());
+        // Match the editor's mono stack (incl. its CJK baseline tweak) so the
+        // IME preedit sits on the same baseline as surrounding text.
+        v.insert(0, format!("{mono_base}-Regular"));
     }
 
-    if let Some(cjk) = cjk_fallbacks {
-        append_cjk_fallbacks(&mut fonts, &cjk);
+    if let Some((regular, bold)) = &system_cjk {
+        append_cjk_fallbacks(
+            &mut fonts,
+            &CjkFallbacks {
+                regular: regular.clone(),
+                bold: bold.clone(),
+            },
+        );
     }
 
+    let _ = FONT_CHOICES.set(choices);
     ctx.set_fonts(fonts);
+}
+
+/// A font the user can pick from the toolbar menu.
+pub struct FontChoice {
+    /// Value stored in [`crate::doc::TextStyle::family`].
+    pub family: FontFamily,
+    /// Full label shown inside the menu.
+    pub label: &'static str,
+    /// Compact label shown on the toolbar button.
+    pub short: &'static str,
+}
+
+static FONT_CHOICES: OnceLock<Vec<FontChoice>> = OnceLock::new();
+
+/// The fonts [`install_fonts`] actually managed to load. Empty before font
+/// installation (the toolbar renders afterwards, so this is fine in practice).
+pub fn font_choices() -> &'static [FontChoice] {
+    FONT_CHOICES.get().map(Vec::as_slice).unwrap_or(&[])
+}
+
+/// All four weight/style variants of a family name ("X", "XBold", ...).
+fn family_variants(base: &str) -> [String; 4] {
+    [
+        base.to_owned(),
+        format!("{base}Bold"),
+        format!("{base}Italic"),
+        format!("{base}BoldItalic"),
+    ]
 }
 
 struct CjkFallbacks {
@@ -163,6 +356,8 @@ fn append_cjk_fallbacks(fonts: &mut egui::FontDefinitions, cjk: &CjkFallbacks) {
             }
         }
     }
+    // Last-resort fallback for every stack, including the single-script
+    // choices (only glyphs missing from their primary font reach it).
     for stack in fonts.families.values_mut() {
         push_font_once(stack, &cjk.regular);
     }
@@ -174,55 +369,88 @@ fn push_font_once(stack: &mut Vec<String>, font: &str) {
     }
 }
 
-/// Try to locate and register regular and bold system CJK faces. On Windows we
-/// prefer Microsoft YaHei (`msyh.ttc` + `msyhbd.ttc`) and fall back to the
-/// corresponding Traditional Chinese, Japanese or Korean system fonts.
-///
-/// Font installation runs once from the eframe creation hook, so each selected
-/// file moves directly into egui without an extra retained copy.
-fn load_system_cjk_fonts(fonts: &mut egui::FontDefinitions) -> Option<CjkFallbacks> {
-    #[cfg(target_os = "windows")]
-    {
-        let regular_candidates = [
-            "C:\\Windows\\Fonts\\msyh.ttc",    // Microsoft YaHei (Simplified CN)
-            "C:\\Windows\\Fonts\\msjh.ttc",    // Microsoft JhengHei (Traditional CN)
-            "C:\\Windows\\Fonts\\YuGothR.ttc", // Yu Gothic (JP)
-            "C:\\Windows\\Fonts\\malgun.ttf",  // Malgun Gothic (KR)
-            "C:\\Windows\\Fonts\\simhei.ttf",  // SimHei (fallback CN)
-            "C:\\Windows\\Fonts\\simsun.ttc",  // SimSun (fallback CN)
-        ];
-        let bold_candidates = [
-            "C:\\Windows\\Fonts\\msyhbd.ttc",   // Microsoft YaHei Bold
-            "C:\\Windows\\Fonts\\msjhbd.ttc",   // Microsoft JhengHei Bold
-            "C:\\Windows\\Fonts\\YuGothB.ttc",  // Yu Gothic Bold
-            "C:\\Windows\\Fonts\\malgunbd.ttf", // Malgun Gothic Bold
-            "C:\\Windows\\Fonts\\simhei.ttf",   // naturally heavy fallback
-        ];
+/// egui positions each glyph at
+/// `row_top + impl.ascent + 0.5 * (family_row_height - impl.row_height)`.
+/// In a stack mixing a Latin base font with a CJK fallback whose vertical
+/// metrics differ (Consolas vs Microsoft YaHei), Chinese and Latin glyphs in
+/// the same row end up on different baselines. We align them by shifting the
+/// LATIN font's baseline down onto the CJK baseline — not the other way
+/// around: the CJK ink is the tallest, and shifting it up would poke it out
+/// of the row rect that selection and caret bands are drawn from.
+fn align_latin_to_cjk_factor(latin: &[u8], cjk: &[u8]) -> Option<f32> {
+    use ab_glyph::{Font as _, FontArc, ScaleFont as _};
+    // FontArc owns 'static data, so parse temporary copies; the vectors are
+    // dropped right after the metrics are read.
+    let latin = FontArc::try_from_vec(latin.to_vec()).ok()?;
+    let cjk = FontArc::try_from_vec(cjk.to_vec()).ok()?;
 
-        let regular_bytes = regular_candidates
-            .iter()
-            .find_map(|path| std::fs::read(path).ok())?;
-        let regular = "SystemCJK-Regular".to_string();
+    // Per-point metrics mirroring how epaint scales fonts (it multiplies the
+    // point size by height_unscaled / units_per_em, see epaint issue #2068).
+    let per_pt = |f: &FontArc| -> Option<(f32, f32, f32)> {
+        let upem = f.units_per_em()? as f32;
+        let scale = f.height_unscaled() / upem;
+        let s = f.as_scaled(upem);
+        let ascent = s.ascent() / upem * scale;
+        let descent = s.descent() / upem * scale;
+        let line_gap = s.line_gap() / upem * scale;
+        Some((ascent, descent, line_gap))
+    };
+    let (lat_ascent, lat_descent, lat_gap) = per_pt(&latin)?;
+    let (cjk_ascent, cjk_descent, cjk_gap) = per_pt(&cjk)?;
+    let lat_row = lat_ascent - lat_descent + lat_gap;
+    let cjk_row = cjk_ascent - cjk_descent + cjk_gap;
+    let latin_scale = latin.height_unscaled() / latin.units_per_em()? as f32;
+    // Latin baseline must move onto the (untweaked) CJK baseline.
+    Some((cjk_ascent + 0.5 * (lat_row - cjk_row) - lat_ascent) / latin_scale)
+}
+
+/// Register the Latin faces of a mixed stack under `<tweaked_base>-<Face>`
+/// with the CJK baseline tweak and return `tweaked_base`; without a CJK
+/// fallback font there is nothing to align, so return `plain_base` and reuse
+/// the plain entries. Faces in one family share vertical metrics, so the
+/// factor from the regular face applies to every face.
+fn latin_stack_base(
+    fonts: &mut egui::FontDefinitions,
+    tweaked_base: &str,
+    plain_base: &str,
+    faces: &[(&'static str, &'static [u8])],
+    cjk: Option<&[u8]>,
+) -> String {
+    let Some(cjk) = cjk else {
+        return plain_base.to_owned();
+    };
+    let factor = align_latin_to_cjk_factor(faces[0].1, cjk).unwrap_or(0.0);
+    for (face, bytes) in faces {
+        let data = egui::FontData::from_static(bytes).tweak(egui::FontTweak {
+            baseline_offset_factor: factor,
+            ..Default::default()
+        });
         fonts
             .font_data
-            .insert(regular.clone(), egui::FontData::from_owned(regular_bytes));
+            .insert(format!("{tweaked_base}-{face}"), data);
+    }
+    tweaked_base.to_owned()
+}
 
-        let bold = bold_candidates
-            .iter()
-            .find_map(|path| std::fs::read(path).ok())
-            .map(|bytes| {
-                let name = "SystemCJK-Bold".to_string();
-                fonts
-                    .font_data
-                    .insert(name.clone(), egui::FontData::from_owned(bytes));
-                name
-            });
-        Some(CjkFallbacks { regular, bold })
+/// Read a font file once per process and leak it, so several `FontData`
+/// entries (tweaked and untweaked) can share the same bytes.
+fn load_static_font(path: &'static str) -> Option<&'static [u8]> {
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, &'static [u8]>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache = cache.lock().ok()?;
+    if let Some(bytes) = cache.get(path) {
+        return Some(bytes);
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        None
-    }
+    let bytes = std::fs::read(path).ok()?;
+    let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    cache.insert(path, leaked);
+    Some(leaked)
+}
+
+fn insert_font_static(fonts: &mut egui::FontDefinitions, name: &str, bytes: &'static [u8]) {
+    fonts
+        .font_data
+        .insert(name.to_owned(), egui::FontData::from_static(bytes));
 }
 
 fn insert_font(fonts: &mut egui::FontDefinitions, name: &str, bytes: &'static [u8]) {
@@ -356,22 +584,22 @@ pub fn paint(editor: &mut Editor, ui: &mut Ui, theme: &EditorTheme) -> Response 
 
 // ---------------- LAYOUT ----------------
 
-struct ParaLayoutEntry {
-    index: usize,
-    origin: Pos2,
-    size: Vec2,
-    galley: Arc<Galley>,
-    marker_text: String,
-    /// Width reserved for list marker / quote bar / indent (px).
-    chrome_left: f32,
-    block_kind: ParagraphKind,
-    block_align: Align,
-    marked: bool,
-    /// Inner text origin (screen coords).
-    text_origin: Pos2,
-}
+fn layout_document(editor: &mut Editor, ui: &Ui, rect: Rect) -> Arc<Vec<ParaLayoutEntry>> {
+    let geometry_bits = [
+        rect.left().to_bits(),
+        rect.top().to_bits(),
+        rect.width().to_bits(),
+        editor.view.scroll_y.to_bits(),
+    ];
+    let document_generation = editor.doc.generation();
+    if let Some(cached) = &editor.view.document_layout_cache {
+        if cached.document_generation == document_generation
+            && cached.geometry_bits == geometry_bits
+        {
+            return cached.entries.clone();
+        }
+    }
 
-fn layout_document(editor: &mut Editor, ui: &Ui, rect: Rect) -> Vec<ParaLayoutEntry> {
     let mut out: Vec<ParaLayoutEntry> = Vec::with_capacity(editor.doc.paragraph_count());
     let mut y = rect.top() + PADDING - editor.view.scroll_y;
     let content_left = rect.left() + MARK_GUTTER_WIDTH + MARK_TEXT_GAP;
@@ -395,14 +623,17 @@ fn layout_document(editor: &mut Editor, ui: &Ui, rect: Rect) -> Vec<ParaLayoutEn
 
         let width_bits = text_width.to_bits();
         let galley = match editor.view.layout_cache[i].as_ref() {
-            Some(cached) if cached.text_width_bits == width_bits && cached.source == *p => {
+            Some(cached)
+                if cached.text_width_bits == width_bits
+                    && cached.source_revision == p.layout_revision() =>
+            {
                 cached.galley.clone()
             }
             _ => {
                 let job = build_job(p, size_pt, text_width);
                 let galley = ui.ctx().fonts(|f| f.layout_job(job));
                 editor.view.layout_cache[i] = Some(ParagraphLayoutCache {
-                    source: p.clone(),
+                    source_revision: p.layout_revision(),
                     text_width_bits: width_bits,
                     galley: galley.clone(),
                 });
@@ -435,7 +666,13 @@ fn layout_document(editor: &mut Editor, ui: &Ui, rect: Rect) -> Vec<ParaLayoutEn
 
         y += block_h + PARA_GAP;
     }
-    out
+    let entries = Arc::new(out);
+    editor.view.document_layout_cache = Some(DocumentLayoutCache {
+        document_generation,
+        geometry_bits,
+        entries: entries.clone(),
+    });
+    entries
 }
 
 fn marker_for(kind: &ParagraphKind, ol_counters: &[u32; 7]) -> (String, [u32; 7]) {
@@ -579,7 +816,7 @@ fn build_job(p: &Paragraph, size_pt: f32, text_width: f32) -> LayoutJob {
         return job;
     }
 
-    for r in &p.runs {
+    for r in p.runs.iter() {
         let size = if r.style.size > 0.0 {
             r.style.size
         } else {
@@ -620,16 +857,21 @@ fn base_format(size_pt: f32, style: &crate::doc::TextStyle, default_color: Color
 }
 
 fn family_for(style: &crate::doc::TextStyle) -> FontFamily {
-    let mono = matches!(style.family, FontFamily::Monospace);
-    match (mono, style.bold, style.italic) {
-        (false, false, false) => FontFamily::Name("Body".into()),
-        (false, true, false) => FontFamily::Name("BodyBold".into()),
-        (false, false, true) => FontFamily::Name("BodyItalic".into()),
-        (false, true, true) => FontFamily::Name("BodyBoldItalic".into()),
-        (true, false, false) => FontFamily::Name("Mono".into()),
-        (true, true, false) => FontFamily::Name("MonoBold".into()),
-        (true, false, true) => FontFamily::Name("MonoItalic".into()),
-        (true, true, true) => FontFamily::Name("MonoBoldItalic".into()),
+    let base: Arc<str> = match &style.family {
+        FontFamily::Monospace => "Mono".into(),
+        FontFamily::Name(name) => name.clone(),
+        _ => "Body".into(),
+    };
+    let variant = match (style.bold, style.italic) {
+        (false, false) => "",
+        (true, false) => "Bold",
+        (false, true) => "Italic",
+        (true, true) => "BoldItalic",
+    };
+    if variant.is_empty() {
+        FontFamily::Name(base)
+    } else {
+        FontFamily::Name(format!("{base}{variant}").into())
     }
 }
 
@@ -655,14 +897,14 @@ fn paint_paragraphs(
         Stroke::new(1.0_f32, theme.divider),
     );
 
-    for entry in layouts {
-        // Cull off-screen.
-        let top = entry.origin.y;
-        let bot = top + entry.size.y;
-        if bot < rect.top() - 40.0 || top > rect.bottom() + 40.0 {
-            continue;
-        }
+    let visible_top = rect.top() - 40.0;
+    let visible_bottom = rect.bottom() + 40.0;
+    let first_visible =
+        layouts.partition_point(|entry| entry.origin.y + entry.size.y < visible_top);
+    let after_visible = first_visible
+        + layouts[first_visible..].partition_point(|entry| entry.origin.y <= visible_bottom);
 
+    for entry in &layouts[first_visible..after_visible] {
         paint_line_mark(painter, theme, entry);
         paint_block_chrome(painter, theme, entry);
         paint_selection_in_para(painter, theme, entry, sel_start, sel_end);
@@ -739,9 +981,10 @@ fn paint_preedit(
     let y0 = entry.text_origin.y + r.top();
     let h = r.height().max(14.0);
 
-    // Use the paragraph's own font size so the preedit matches surrounding text.
+    // Use the paragraph's own font size and the document's default (mono)
+    // family so the preedit matches surrounding text.
     let size_pt = block_size(&entry.block_kind);
-    let font = FontId::proportional(size_pt);
+    let font = FontId::monospace(size_pt);
     let galley = painter.ctx().fonts(|f| {
         f.layout(
             preedit.to_string(),
@@ -1038,24 +1281,20 @@ fn mark_gutter_hit(rect: Rect, layouts: &[ParaLayoutEntry], pos: Pos2) -> Option
         return None;
     }
 
-    let mut previous = first;
-    for entry in layouts {
-        let top = entry.origin.y;
-        let bottom = top + entry.size.y;
-        if pos.y <= bottom {
-            if pos.y < top {
-                let previous_bottom = previous.origin.y + previous.size.y;
-                return Some(if pos.y < previous_bottom + (top - previous_bottom) * 0.5 {
-                    previous.index
-                } else {
-                    entry.index
-                });
-            }
-            return Some(entry.index);
-        }
-        previous = entry;
+    let index = layouts.partition_point(|entry| entry.origin.y + entry.size.y < pos.y);
+    let entry = layouts.get(index)?;
+    if pos.y < entry.origin.y {
+        let previous = &layouts[index - 1];
+        let previous_bottom = previous.origin.y + previous.size.y;
+        return Some(
+            if pos.y < previous_bottom + (entry.origin.y - previous_bottom) * 0.5 {
+                previous.index
+            } else {
+                entry.index
+            },
+        );
     }
-    Some(last.index)
+    Some(entry.index)
 }
 
 fn handle_wheel(editor: &mut Editor, response: &Response) {
@@ -1071,16 +1310,22 @@ fn handle_wheel(editor: &mut Editor, response: &Response) {
 
 fn word_bounds_at(editor: &Editor, at: Caret) -> Option<(Caret, Caret)> {
     let p = editor.doc.paragraph(at.para)?;
-    let chars: Vec<char> = p.text().chars().collect();
-    if chars.is_empty() {
+    let len = p.char_len();
+    if len == 0 {
         return None;
     }
-    let mut start = at.offset.min(chars.len());
+    let mut start = at.offset.min(len);
     let mut end = start;
-    while start > 0 && is_word_char(chars[start - 1]) {
-        start -= 1;
+    for ch in p.chars().rev().skip(len - start) {
+        if !is_word_char(ch) {
+            break;
+        }
+        start = start.saturating_sub(1);
     }
-    while end < chars.len() && is_word_char(chars[end]) {
+    for ch in p.chars().skip(end) {
+        if !is_word_char(ch) {
+            break;
+        }
         end += 1;
     }
     if start == end {
@@ -1113,44 +1358,73 @@ fn hit_test(editor: &Editor, layouts: &[ParaLayoutEntry], pos: Pos2) -> Caret {
         };
     }
 
-    let mut previous: Option<&ParaLayoutEntry> = None;
-    for entry in layouts {
-        let top = entry.origin.y;
-        let bot = top + entry.size.y;
-        if pos.y < top {
-            let previous = previous.expect("first paragraph handled above");
-            let previous_bottom = previous.origin.y + previous.size.y;
-            let gap_midpoint = previous_bottom + (top - previous_bottom) * 0.5;
-            return if pos.y < gap_midpoint {
-                Caret {
-                    para: previous.index,
-                    offset: text_char_len(&previous.galley),
-                }
-            } else {
-                Caret {
-                    para: entry.index,
-                    offset: 0,
-                }
-            };
-        }
-        if pos.y >= top && pos.y <= bot {
-            let local = Vec2::new(pos.x - entry.text_origin.x, pos.y - entry.text_origin.y);
-            let cursor = entry.galley.cursor_from_pos(local);
-            let char_off = cursor.ccursor.index.min(text_char_len(&entry.galley));
-            return Caret {
+    let index = layouts.partition_point(|entry| entry.origin.y + entry.size.y < pos.y);
+    let Some(entry) = layouts.get(index) else {
+        return editor.doc.end_caret();
+    };
+    if pos.y < entry.origin.y {
+        let previous = &layouts[index - 1];
+        let previous_bottom = previous.origin.y + previous.size.y;
+        let gap_midpoint = previous_bottom + (entry.origin.y - previous_bottom) * 0.5;
+        return if pos.y < gap_midpoint {
+            Caret {
+                para: previous.index,
+                offset: text_char_len(&previous.galley),
+            }
+        } else {
+            Caret {
                 para: entry.index,
-                offset: char_off,
-            };
-        }
-        previous = Some(entry);
+                offset: 0,
+            }
+        };
     }
-    editor.doc.end_caret()
+    let local = Vec2::new(pos.x - entry.text_origin.x, pos.y - entry.text_origin.y);
+    let cursor = entry.galley.cursor_from_pos(local);
+    Caret {
+        para: entry.index,
+        offset: cursor.ccursor.index.min(text_char_len(&entry.galley)),
+    }
 }
 
 // ---------------- KEYBOARD ----------------
 
+/// Minimal owned input snapshot for the custom editor. Cloning egui's entire
+/// `InputState` also copies pointer/touch state, key sets and timing data that
+/// text editing never reads. Frames without events stay allocation-free.
+struct EditorInput {
+    modifiers: Modifiers,
+    events: Vec<egui::Event>,
+}
+
+impl EditorInput {
+    fn read(ctx: &Context) -> Self {
+        ctx.input(|input| Self {
+            modifiers: input.modifiers,
+            events: input.events.clone(),
+        })
+    }
+
+    fn consume_key(&mut self, modifiers: Modifiers, logical_key: Key) -> bool {
+        let mut matched = false;
+        self.events.retain(|event| {
+            let is_match = matches!(
+                event,
+                egui::Event::Key {
+                    key,
+                    modifiers: event_modifiers,
+                    pressed: true,
+                    ..
+                } if *key == logical_key && event_modifiers.matches_logically(modifiers)
+            );
+            matched |= is_match;
+            !is_match
+        });
+        matched
+    }
+}
+
 fn handle_keyboard(editor: &mut Editor, ctx: &Context, layouts: &[ParaLayoutEntry]) {
-    let mut input = ctx.input(|i| i.clone());
+    let mut input = EditorInput::read(ctx);
     let mods = input.modifiers;
     let mut had_ime_commit = false;
 
@@ -1372,7 +1646,7 @@ fn copy_selection(editor: &Editor, ctx: &Context) {
         let start = if i == a.para { a.offset } else { 0 };
         let end = if i == b.para { b.offset } else { plen };
         if start < end {
-            text.push_str(&para_slice_text(p, start, end));
+            p.append_char_range_to(&mut text, start, end);
         }
         if i < b.para {
             text.push('\n');
@@ -1388,32 +1662,10 @@ fn copy_current_line(editor: &Editor, ctx: &Context) {
     let Some(paragraph) = editor.doc.paragraph(editor.view.caret.para) else {
         return;
     };
-    let mut text = paragraph.text();
+    let mut text = String::with_capacity(paragraph.byte_len() + 1);
+    paragraph.append_text_to(&mut text);
     text.push('\n');
     ctx.copy_text(text);
-}
-
-fn para_slice_text(p: &Paragraph, start: usize, end: usize) -> String {
-    let mut out = String::new();
-    let mut pos = 0usize;
-    for r in &p.runs {
-        let len = r.text.chars().count();
-        let rs = pos;
-        let re = pos + len;
-        if re <= start {
-            pos = re;
-            continue;
-        }
-        if rs >= end {
-            break;
-        }
-        let s = start.max(rs) - rs;
-        let e = end.min(re) - rs;
-        let piece: String = r.text.chars().skip(s).take(e - s).collect();
-        out.push_str(&piece);
-        pos = re;
-    }
-    out
 }
 
 // ---------------- MOVEMENT ----------------
@@ -1479,12 +1731,20 @@ fn move_word_left(editor: &mut Editor, shift: bool) {
     let Some(paragraph) = editor.doc.paragraph(c.para) else {
         return;
     };
-    let chars: Vec<char> = paragraph.text().chars().collect();
-    let mut offset = c.offset.min(chars.len());
-    while offset > 0 && !is_word_char(chars[offset - 1]) {
+    let len = paragraph.char_len();
+    let mut offset = c.offset.min(len);
+    let mut chars = paragraph.chars().rev().skip(len - offset);
+    for ch in chars.by_ref() {
+        if is_word_char(ch) {
+            offset -= 1;
+            break;
+        }
         offset -= 1;
     }
-    while offset > 0 && is_word_char(chars[offset - 1]) {
+    for ch in chars {
+        if !is_word_char(ch) {
+            break;
+        }
         offset -= 1;
     }
     editor.move_caret_internal(
@@ -1506,18 +1766,20 @@ fn move_word_right(editor: &mut Editor, shift: bool) {
     let Some(paragraph) = editor.doc.paragraph(c.para) else {
         return;
     };
-    let chars: Vec<char> = paragraph.text().chars().collect();
-    if c.offset >= chars.len() {
+    let len = paragraph.char_len();
+    if c.offset >= len {
         move_right(editor, shift);
         return;
     }
     let mut offset = c.offset;
-    while offset < chars.len() && is_word_char(chars[offset]) {
+    let mut chars = paragraph.chars().skip(offset).peekable();
+    while chars.next_if(|ch| is_word_char(*ch)).is_some() {
         offset += 1;
     }
-    while offset < chars.len() && !is_word_char(chars[offset]) {
+    while chars.next_if(|ch| !is_word_char(*ch)).is_some() {
         offset += 1;
     }
+    drop(chars);
     editor.move_caret_internal(
         Caret {
             para: c.para,
@@ -1628,21 +1890,19 @@ fn move_vertical(editor: &mut Editor, layouts: &[ParaLayoutEntry], shift: bool, 
 /// window anchor so CJK input popups appear right where you're typing.
 fn caret_ime_rect(editor: &Editor, layouts: &[ParaLayoutEntry], _view_rect: Rect) -> Rect {
     let caret = editor.view.caret;
-    for entry in layouts {
-        if entry.index == caret.para {
-            let galley = &entry.galley;
-            let char_off = caret.offset.min(text_char_len(galley));
-            let r = galley.pos_from_ccursor(CCursor {
-                index: galley_char_index(galley, char_off),
-                prefer_next_row: false,
-            });
-            let x = entry.text_origin.x + r.left();
-            let y = entry.text_origin.y + r.top();
-            return Rect::from_min_size(
-                Pos2::new(x, y),
-                Vec2::new(r.width().max(1.0), r.height().max(14.0)),
-            );
-        }
+    if let Some(entry) = layouts.get(caret.para) {
+        let galley = &entry.galley;
+        let char_off = caret.offset.min(text_char_len(galley));
+        let r = galley.pos_from_ccursor(CCursor {
+            index: galley_char_index(galley, char_off),
+            prefer_next_row: false,
+        });
+        let x = entry.text_origin.x + r.left();
+        let y = entry.text_origin.y + r.top();
+        return Rect::from_min_size(
+            Pos2::new(x, y),
+            Vec2::new(r.width().max(1.0), r.height().max(14.0)),
+        );
     }
     editor.view.content_rect
 }
@@ -1654,10 +1914,7 @@ fn ensure_caret_visible(
 ) -> bool {
     let caret = view.caret;
     let old_scroll = view.scroll_y;
-    for entry in layouts {
-        if entry.index != caret.para {
-            continue;
-        }
+    if let Some(entry) = layouts.get(caret.para) {
         let cursor = entry
             .galley
             .from_ccursor(CCursor::new(galley_char_index(&entry.galley, caret.offset)));
@@ -1680,6 +1937,50 @@ fn ensure_caret_visible(
 mod tests {
     use super::*;
 
+    /// Manual performance probe for the hot cached-frame path. Kept ignored
+    /// so normal correctness tests remain instant; run explicitly with:
+    /// `cargo test benchmark_cached_large_document_layout -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual performance benchmark"]
+    fn benchmark_cached_large_document_layout() {
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        let mut source = String::with_capacity(1_000_000);
+        for index in 0..10_000 {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                source,
+                "{index:05} The quick brown fox jumps over the lazy dog 中文😀"
+            );
+        }
+        source.pop();
+        let mut editor = Editor::new();
+        editor.replace_with_plain_text(&source);
+
+        // Warm every paragraph's shaped-text cache before measuring reuse.
+        let _ = ctx.run(editor_test_input(Vec::new()), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                std::hint::black_box(layout_document(&mut editor, ui, ui.max_rect()));
+            });
+        });
+
+        const FRAMES: usize = 120;
+        let started = std::time::Instant::now();
+        for _ in 0..FRAMES {
+            let _ = ctx.run(editor_test_input(Vec::new()), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    std::hint::black_box(layout_document(&mut editor, ui, ui.max_rect()));
+                });
+            });
+        }
+        let elapsed = started.elapsed();
+        eprintln!(
+            "cached layout: {FRAMES} frames / 10000 paragraphs = {:?} ({:?}/frame)",
+            elapsed,
+            elapsed / FRAMES as u32
+        );
+    }
+
     #[test]
     fn bold_cjk_face_precedes_regular_cjk_fallback() {
         let mut fonts = egui::FontDefinitions::default();
@@ -1698,6 +1999,139 @@ mod tests {
             fonts.families.get(&bold_family).unwrap(),
             &["LatinBold", "CjkBold", "CjkRegular"]
         );
+    }
+
+    #[test]
+    fn terminal_grid_cell_widths() {
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        let mut widths = Vec::new();
+        let _ = ctx.run(Default::default(), |ctx| {
+            for family in ["Mono", "SimSun", "YaHei"] {
+                let id = FontId::new(15.0, FontFamily::Name(family.into()));
+                let w = |c: char| ctx.fonts(|f| f.glyph_width(&id, c));
+                widths.push((family.to_owned(), w('M'), w(' '), w('中')));
+            }
+        });
+        for (family, latin, space, cjk) in &widths {
+            eprintln!(
+                "{family}: latin={latin:.3} space={space:.3} cjk={cjk:.3} cjk/latin={:.3}",
+                cjk / latin
+            );
+        }
+        // Terminals lay text out on a grid where one CJK cell equals exactly
+        // two Latin cells. SimSun keeps that ratio (halfwidth Latin +
+        // fullwidth CJK), so column-aligned text stays aligned; the default
+        // Consolas+YaHei mono mix does not.
+        let (_, simsun_latin, _, simsun_cjk) = widths[1].clone();
+        assert!(
+            (simsun_cjk - 2.0 * simsun_latin).abs() < 0.15,
+            "SimSun lost the 2:1 grid ratio"
+        );
+    }
+
+    #[test]
+    fn selection_row_covers_tallest_glyph_ink() {
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        let mut report = String::new();
+        let mut worst = 0.0f32;
+        let _ = ctx.run(Default::default(), |ctx| {
+            for family in ["Mono", "SimSun"] {
+                let job = LayoutJob::simple(
+                    "A中b文C".to_owned(),
+                    FontId::new(15.0, FontFamily::Name(family.into())),
+                    Color32::WHITE,
+                    f32::INFINITY,
+                );
+                let galley = ctx.fonts(|f| f.layout_job(job));
+                let row = &galley.rows[0];
+                // The selection band is the cursor rect, i.e. the row rect.
+                let cursor = galley.from_ccursor(CCursor::new(0));
+                let sel = galley.pos_from_cursor(&cursor);
+                for glyph in &row.glyphs {
+                    if glyph.uv_rect.size.y <= 0.0 {
+                        continue;
+                    }
+                    let ink_top = glyph.pos.y + glyph.uv_rect.offset.y;
+                    let ink_bottom = ink_top + glyph.uv_rect.size.y;
+                    let overhang = (sel.top() - ink_top).max(ink_bottom - sel.bottom());
+                    use std::fmt::Write as _;
+                    let _ = writeln!(
+                        report,
+                        "{family} '{}' ink {:.2}..{:.2} sel {:.2}..{:.2} overhang {overhang:.2}",
+                        glyph.chr,
+                        ink_top,
+                        ink_bottom,
+                        sel.top(),
+                        sel.bottom()
+                    );
+                    worst = worst.max(overhang);
+                }
+            }
+        });
+        eprintln!("{report}");
+        assert!(
+            worst < 1.0,
+            "glyph ink escapes the selection band by {worst:.2}px"
+        );
+    }
+
+    #[test]
+    fn mono_family_aligns_cjk_and_latin_baselines() {
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        let mut ys = Vec::new();
+        let _ = ctx.run(Default::default(), |ctx| {
+            let job = LayoutJob::simple(
+                "A中b文C".to_owned(),
+                FontId::new(24.0, FontFamily::Name("Mono".into())),
+                Color32::WHITE,
+                f32::INFINITY,
+            );
+            ys.extend(
+                ctx.fonts(|f| f.layout_job(job)).rows[0]
+                    .glyphs
+                    .iter()
+                    .map(|glyph| glyph.pos.y),
+            );
+        });
+        // Without the tweak the CJK glyphs sit visibly lower than the Latin
+        // ones in the same row; egui rounds positions to whole pixels.
+        assert!(ys.len() >= 5, "expected 5 glyphs, got {ys:?}");
+        let spread =
+            ys.iter().cloned().fold(f32::MIN, f32::max) - ys.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(spread < 0.6, "baseline spread too large: {ys:?}");
+    }
+
+    #[test]
+    fn single_script_families_align_cjk_and_latin_baselines() {
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        // SimSun serves Latin and CJK from one font, so alignment holds by
+        // construction; guard against future stack changes reintroducing a
+        // mixed stack here.
+        for family in ["SimSun", "SimHei"] {
+            let mut ys = Vec::new();
+            let _ = ctx.run(Default::default(), |ctx| {
+                let job = LayoutJob::simple(
+                    "A中b文C".to_owned(),
+                    FontId::new(24.0, FontFamily::Name(family.into())),
+                    Color32::WHITE,
+                    f32::INFINITY,
+                );
+                ys.extend(
+                    ctx.fonts(|f| f.layout_job(job)).rows[0]
+                        .glyphs
+                        .iter()
+                        .map(|glyph| glyph.pos.y),
+                );
+            });
+            assert!(ys.len() >= 5, "{family}: expected 5 glyphs, got {ys:?}");
+            let spread = ys.iter().cloned().fold(f32::MIN, f32::max)
+                - ys.iter().cloned().fold(f32::MAX, f32::min);
+            assert!(spread < 0.6, "{family} baseline spread too large: {ys:?}");
+        }
     }
 
     #[test]

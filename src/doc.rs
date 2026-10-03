@@ -11,6 +11,18 @@
 //! empty runs are pruned, so rendering stays cheap and HTML export is clean.
 
 use egui::{Color32, FontFamily};
+use std::collections::VecDeque;
+use std::mem::size_of;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+
+static NEXT_LAYOUT_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_layout_revision() -> u64 {
+    NEXT_LAYOUT_REVISION.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Inline character style applied to a run of text.
 #[derive(Clone, Debug, PartialEq)]
@@ -38,7 +50,7 @@ impl Default for TextStyle {
             color: None,
             background: None,
             size: 0.0,
-            family: FontFamily::Proportional,
+            family: FontFamily::Monospace,
         }
     }
 }
@@ -99,15 +111,25 @@ pub struct ParagraphStyle {
 /// A maximal run of text sharing one [`TextStyle`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextRun {
-    pub text: String,
+    /// Text bytes are shared by document snapshots and the layout cache.
+    /// Editing uses `Arc::make_mut`, so only the touched run is copied when an
+    /// undo snapshot still references the old value.
+    pub text: Arc<String>,
     pub style: TextStyle,
 }
 
 /// A paragraph: block style plus ordered runs.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Paragraph {
     pub style: ParagraphStyle,
-    pub runs: Vec<TextRun>,
+    /// Run metadata is also copy-on-write, making whole-document undo
+    /// snapshots proportional to paragraph count rather than total run/text
+    /// bytes. Only edited paragraphs detach their run vectors.
+    pub runs: Arc<Vec<TextRun>>,
+    char_len: usize,
+    /// O(1) cache identity for shaped text. This is deliberately excluded
+    /// from semantic equality and refreshed after every content/style edit.
+    layout_revision: u64,
 }
 
 impl Paragraph {
@@ -115,7 +137,9 @@ impl Paragraph {
     pub fn new_body() -> Self {
         Self {
             style: ParagraphStyle::default(),
-            runs: Vec::new(),
+            runs: Arc::new(Vec::new()),
+            char_len: 0,
+            layout_revision: next_layout_revision(),
         }
     }
 
@@ -123,8 +147,9 @@ impl Paragraph {
     pub fn from_text(text: &str) -> Self {
         let mut p = Self::new_body();
         if !text.is_empty() {
-            p.runs.push(TextRun {
-                text: text.to_string(),
+            p.char_len = text.chars().count();
+            Arc::make_mut(&mut p.runs).push(TextRun {
+                text: Arc::new(text.to_string()),
                 style: TextStyle::default(),
             });
         }
@@ -133,34 +158,104 @@ impl Paragraph {
 
     /// Concatenated run text (no trailing newline).
     pub fn text(&self) -> String {
-        let mut s = String::with_capacity(self.runs.iter().map(|run| run.text.len()).sum());
-        for r in &self.runs {
-            s.push_str(&r.text);
-        }
+        let mut s = String::with_capacity(self.byte_len());
+        self.append_text_to(&mut s);
         s
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.runs.iter().map(|run| run.text.len()).sum()
+    }
+
+    pub fn append_text_to(&self, out: &mut String) {
+        for run in self.runs.iter() {
+            out.push_str(run.text.as_str());
+        }
+    }
+
+    pub fn chars(&self) -> impl DoubleEndedIterator<Item = char> + '_ {
+        self.runs.iter().flat_map(|run| run.text.chars())
+    }
+
+    /// Append a character range directly into an existing buffer without
+    /// constructing a temporary paragraph string or `Vec<char>`.
+    pub fn append_char_range_to(&self, out: &mut String, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let mut position = 0usize;
+        for run in self.runs.iter() {
+            let run_len = run.text.chars().count();
+            let run_end = position + run_len;
+            if run_end <= start {
+                position = run_end;
+                continue;
+            }
+            if position >= end {
+                break;
+            }
+            let local_start = start.saturating_sub(position).min(run_len);
+            let local_end = end.saturating_sub(position).min(run_len);
+            let (byte_start, byte_end) =
+                char_range_to_byte_range(run.text.as_str(), local_start, local_end);
+            out.push_str(&run.text[byte_start..byte_end]);
+            position = run_end;
+        }
     }
 
     /// Total character count across all runs.
     pub fn char_len(&self) -> usize {
-        self.runs.iter().map(|r| r.text.chars().count()).sum()
+        self.char_len
     }
 
     /// Coalesce adjacent equal-styled runs and drop empty ones.
     pub fn normalize(&mut self) {
         let mut out: Vec<TextRun> = Vec::new();
-        for r in std::mem::take(&mut self.runs) {
+        for r in std::mem::take(Arc::make_mut(&mut self.runs)) {
             if r.text.is_empty() {
                 continue;
             }
             if let Some(last) = out.last_mut() {
                 if last.style == r.style {
-                    last.text.push_str(&r.text);
+                    Arc::make_mut(&mut last.text).push_str(r.text.as_str());
                     continue;
                 }
             }
             out.push(r);
         }
-        self.runs = out;
+        self.char_len = out.iter().map(|run| run.text.chars().count()).sum();
+        self.runs = Arc::new(out);
+        self.touch_layout();
+    }
+
+    pub(crate) fn layout_revision(&self) -> u64 {
+        self.layout_revision
+    }
+
+    fn touch_layout(&mut self) {
+        self.layout_revision = next_layout_revision();
+    }
+
+    fn from_parts(style: ParagraphStyle, runs: Vec<TextRun>) -> Self {
+        let char_len = runs.iter().map(|run| run.text.chars().count()).sum();
+        Self {
+            style,
+            runs: Arc::new(runs),
+            char_len,
+            layout_revision: next_layout_revision(),
+        }
+    }
+}
+
+impl Default for Paragraph {
+    fn default() -> Self {
+        Self::new_body()
+    }
+}
+
+impl PartialEq for Paragraph {
+    fn eq(&self, other: &Self) -> bool {
+        self.style == other.style && self.runs == other.runs
     }
 }
 
@@ -208,10 +303,13 @@ impl Selection {
 #[derive(Clone, Debug)]
 pub struct Document {
     pub paragraphs: Vec<Paragraph>,
+    /// Cached number of text characters (paragraph separators excluded).
+    /// Maintained by mutation primitives so status updates remain O(1).
+    total_chars: usize,
     dirty: bool,
     /// Snapshot-based undo/redo. Bounded; oldest dropped beyond cap.
-    undo_stack: Vec<HistoryEntry>,
-    redo_stack: Vec<HistoryEntry>,
+    undo_stack: VecDeque<HistoryEntry>,
+    redo_stack: VecDeque<HistoryEntry>,
     generation: u64,
     /// Consecutive character edits share one snapshot until navigation or a
     /// structural command breaks the group. Without this, typing N characters
@@ -226,6 +324,16 @@ struct HistoryEntry {
 }
 
 const MAX_UNDO: usize = 500;
+/// Bound the paragraph-table portion of history. Run/text buffers are shared
+/// copy-on-write, so this is the dominant predictable per-snapshot cost.
+const MAX_UNDO_TABLE_BYTES: usize = 64 * 1024 * 1024;
+
+fn undo_capacity(paragraph_count: usize) -> usize {
+    let snapshot_bytes = paragraph_count
+        .saturating_mul(size_of::<Paragraph>())
+        .max(1);
+    (MAX_UNDO_TABLE_BYTES / snapshot_bytes).clamp(1, MAX_UNDO)
+}
 
 #[derive(Clone, Copy, Debug)]
 enum UndoGroup {
@@ -239,10 +347,15 @@ impl Document {
         let paragraphs = vec![Paragraph::new_body()];
         Self {
             paragraphs,
+            total_chars: 0,
             dirty: false,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            generation: 0,
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
+            // A document may replace another document in an existing editor.
+            // A process-wide monotonic identity prevents the whole-document
+            // layout cache from treating two freshly loaded documents as the
+            // same generation merely because both have made zero edits.
+            generation: next_layout_revision(),
             undo_group: None,
         }
     }
@@ -262,8 +375,9 @@ impl Document {
         for p in &mut d.paragraphs {
             p.normalize();
         }
+        d.total_chars = d.paragraphs.iter().map(Paragraph::char_len).sum();
         d.dirty = false;
-        d.generation = d.generation.wrapping_add(1);
+        d.generation = next_layout_revision();
         d
     }
 
@@ -293,23 +407,25 @@ impl Document {
     }
 
     pub fn total_chars(&self) -> usize {
-        self.paragraphs.iter().map(|p| p.char_len()).sum()
+        self.total_chars
+    }
+
+    /// Recompute derived metrics after a bulk importer installs paragraphs by
+    /// direct ownership transfer. Interactive mutations maintain these values
+    /// incrementally and must not call this full-document path.
+    pub(crate) fn rebuild_metrics(&mut self) {
+        self.total_chars = self.paragraphs.iter().map(Paragraph::char_len).sum();
     }
 
     /// Flat text representation: paragraphs joined by `\n`.
     pub fn to_plain_text(&self) -> String {
-        let byte_len: usize = self
-            .paragraphs
-            .iter()
-            .flat_map(|paragraph| &paragraph.runs)
-            .map(|run| run.text.len())
-            .sum();
+        let byte_len: usize = self.paragraphs.iter().map(Paragraph::byte_len).sum();
         let mut s = String::with_capacity(byte_len + self.paragraphs.len().saturating_sub(1));
         for (i, p) in self.paragraphs.iter().enumerate() {
             if i > 0 {
                 s.push('\n');
             }
-            s.push_str(&p.text());
+            p.append_text_to(&mut s);
         }
         s
     }
@@ -354,12 +470,13 @@ impl Document {
     }
 
     fn push_undo_snapshot(&mut self, caret: Caret) {
-        if self.undo_stack.len() >= MAX_UNDO {
-            self.undo_stack.remove(0);
+        let max_entries = undo_capacity(self.paragraphs.len());
+        while self.undo_stack.len() >= max_entries {
+            self.undo_stack.pop_front();
         }
         // Clone current content snapshot (without undo stacks to save memory).
         let snap = self.snapshot();
-        self.undo_stack.push(HistoryEntry {
+        self.undo_stack.push_back(HistoryEntry {
             document: snap,
             caret: self.clamp_caret(caret),
         });
@@ -387,9 +504,10 @@ impl Document {
     fn snapshot(&self) -> Document {
         Document {
             paragraphs: self.paragraphs.clone(),
+            total_chars: self.total_chars,
             dirty: self.dirty,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
             generation: 0,
             undo_group: None,
         }
@@ -397,7 +515,7 @@ impl Document {
 
     fn commit(&mut self) {
         self.dirty = true;
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = next_layout_revision();
     }
 
     pub fn can_undo(&self) -> bool {
@@ -415,9 +533,9 @@ impl Document {
 
     pub fn undo_with_caret(&mut self, current_caret: Caret) -> Option<Caret> {
         self.undo_group = None;
-        if let Some(prev) = self.undo_stack.pop() {
+        if let Some(prev) = self.undo_stack.pop_back() {
             let cur = self.snapshot();
-            self.redo_stack.push(HistoryEntry {
+            self.redo_stack.push_back(HistoryEntry {
                 document: cur,
                 caret: self.clamp_caret(current_caret),
             });
@@ -435,9 +553,9 @@ impl Document {
 
     pub fn redo_with_caret(&mut self, current_caret: Caret) -> Option<Caret> {
         self.undo_group = None;
-        if let Some(next) = self.redo_stack.pop() {
+        if let Some(next) = self.redo_stack.pop_back() {
             let cur = self.snapshot();
-            self.undo_stack.push(HistoryEntry {
+            self.undo_stack.push_back(HistoryEntry {
                 document: cur,
                 caret: self.clamp_caret(current_caret),
             });
@@ -450,8 +568,9 @@ impl Document {
 
     fn apply_snapshot(&mut self, other: Document) {
         self.paragraphs = other.paragraphs;
+        self.total_chars = other.total_chars;
         self.dirty = other.dirty;
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = next_layout_revision();
     }
 
     // ---- text editing ----
@@ -464,9 +583,13 @@ impl Document {
             return at;
         }
         if s.contains('\n') {
-            return self.insert_multiline(at, s);
+            let caret = self.insert_multiline(at, s);
+            self.total_chars += s.chars().filter(|&ch| ch != '\n').count();
+            return caret;
         }
-        self.insert_into_paragraph(at, s)
+        let caret = self.insert_into_paragraph(at, s);
+        self.total_chars += s.chars().count();
+        caret
     }
 
     /// Like [`insert_raw`](Self::insert_raw) but the inserted text adopts the
@@ -481,14 +604,17 @@ impl Document {
             // For multiline inserts we don't propagate explicit style to every
             // spawned paragraph; fall back to plain insert (rare path).
             let c = self.insert_multiline(at, s);
+            self.total_chars += s.chars().filter(|&ch| ch != '\n').count();
             // Apply the carry style to the inserted range for fidelity.
             return c;
         }
         let para = &mut self.paragraphs[at.para];
         insert_text_at_offset_with_style(para, at.offset, s, style.clone());
+        let inserted_chars = s.chars().count();
+        self.total_chars += inserted_chars;
         Caret {
             para: at.para,
-            offset: at.offset + s.chars().count(),
+            offset: at.offset + inserted_chars,
         }
     }
 
@@ -509,7 +635,7 @@ impl Document {
 
         let original = std::mem::take(&mut self.paragraphs[para_idx]);
         let (mut before, after) = split_paragraph_at(&original, offset);
-        let mut after_runs = after.runs;
+        let mut after_runs = (*after.runs).clone();
         let block_style = original.style.clone();
         // When a marked paragraph is split at column zero, the original
         // content moves to the final paragraph, so the mark follows it.
@@ -529,18 +655,15 @@ impl Document {
         for (i, chunk) in parts.iter().enumerate().skip(1) {
             let mut style = block_style.clone();
             style.marked = move_mark_to_tail && i == last_idx;
-            let mut p = Paragraph {
-                style,
-                runs: Vec::new(),
-            };
+            let mut p = Paragraph::from_parts(style, Vec::new());
             if !chunk.is_empty() {
-                p.runs.push(TextRun {
-                    text: chunk.to_string(),
+                Arc::make_mut(&mut p.runs).push(TextRun {
+                    text: Arc::new(chunk.to_string()),
                     style: TextStyle::default(),
                 });
             }
             if i == last_idx {
-                p.runs.append(&mut after_runs);
+                Arc::make_mut(&mut p.runs).append(&mut after_runs);
             }
             p.normalize();
             new_seq.push(p);
@@ -572,11 +695,18 @@ impl Document {
             // Single-paragraph delete.
             let len = b.offset - a.offset;
             remove_chars_in_paragraph(&mut self.paragraphs[a.para], a.offset, len);
+            self.total_chars -= len;
             return a;
         }
         // Multi-paragraph: merge [a.para .. b.para] into one paragraph,
         // keeping text before a.offset and text after b.offset.
         // Preserve a bookmark from either side of the merge.
+        let removed_chars = self.paragraphs[a.para].char_len() - a.offset
+            + self.paragraphs[a.para + 1..b.para]
+                .iter()
+                .map(Paragraph::char_len)
+                .sum::<usize>()
+            + b.offset;
         let merged_marked = self.paragraphs[a.para..=b.para]
             .iter()
             .any(|paragraph| paragraph.style.marked);
@@ -591,8 +721,8 @@ impl Document {
             remove_chars_in_paragraph(&mut merged, a.offset, merged_len - a.offset);
         }
         // Append tail.
-        for r in tail.runs {
-            merged.runs.push(r);
+        for r in tail.runs.iter() {
+            Arc::make_mut(&mut merged.runs).push(r.clone());
         }
         merged.style.marked = merged_marked;
         merged.normalize();
@@ -600,6 +730,7 @@ impl Document {
         // Remove paragraphs a.para..=b.para, then insert merged at a.para.
         let end = b.para + 1;
         self.paragraphs.splice(a.para..end, std::iter::once(merged));
+        self.total_chars -= removed_chars;
         a
     }
 
@@ -608,6 +739,7 @@ impl Document {
         if at.offset > 0 {
             // Count chars to delete (handle combining marks minimally: delete 1 char).
             remove_chars_in_paragraph(&mut self.paragraphs[at.para], at.offset - 1, 1);
+            self.total_chars -= 1;
             return Caret {
                 para: at.para,
                 offset: at.offset - 1,
@@ -636,6 +768,7 @@ impl Document {
         let plen = self.para_len(at.para);
         if at.offset < plen {
             remove_chars_in_paragraph(&mut self.paragraphs[at.para], at.offset, 1);
+            self.total_chars -= 1;
             return at;
         }
         if at.para + 1 < self.paragraphs.len() {
@@ -772,6 +905,7 @@ impl Document {
         self.begin_edit(sel.caret);
         for p in &mut self.paragraphs[a.para..=b.para] {
             p.style.kind = kind.clone();
+            p.touch_layout();
         }
         self.commit();
     }
@@ -782,6 +916,7 @@ impl Document {
         self.begin_edit(sel.caret);
         for p in &mut self.paragraphs[a.para..=b.para] {
             p.style.align = align;
+            p.touch_layout();
         }
         self.commit();
     }
@@ -813,6 +948,7 @@ impl Document {
                 }
                 _ => {}
             }
+            p.touch_layout();
         }
         self.commit();
     }
@@ -843,6 +979,7 @@ impl Document {
                         ((paragraph.style.indent as i8) + delta).clamp(0, 6) as u8;
                 }
             }
+            paragraph.touch_layout();
         }
         self.commit();
     }
@@ -887,6 +1024,7 @@ impl Document {
         let paragraph = paragraph.min(self.paragraphs.len() - 1);
         self.begin_edit(caret);
         let marked = self.paragraphs[paragraph].style.marked;
+        self.total_chars -= self.paragraphs[paragraph].char_len();
         let mut divider = Paragraph::new_body();
         divider.style.kind = ParagraphKind::Divider;
         divider.style.marked = marked;
@@ -935,10 +1073,12 @@ impl Document {
     pub fn duplicate_selected_paragraphs(&mut self, sel: Selection, direction: i8) -> Selection {
         let (start, end) = self.selected_paragraph_range(sel);
         let copies = self.paragraphs[start..=end].to_vec();
+        let copied_chars = copies.iter().map(Paragraph::char_len).sum::<usize>();
         let count = copies.len();
         self.begin_edit(sel.caret);
         let insert_at = if direction < 0 { start } else { end + 1 };
         self.paragraphs.splice(insert_at..insert_at, copies);
+        self.total_chars += copied_chars;
         self.commit();
 
         if direction < 0 {
@@ -957,8 +1097,13 @@ impl Document {
     pub fn delete_selected_paragraphs(&mut self, sel: Selection) -> Selection {
         let (start, end) = self.selected_paragraph_range(sel);
         let preferred_offset = sel.caret.offset;
+        let removed_chars = self.paragraphs[start..=end]
+            .iter()
+            .map(Paragraph::char_len)
+            .sum::<usize>();
         self.begin_edit(sel.caret);
         self.paragraphs.drain(start..=end);
+        self.total_chars -= removed_chars;
         if self.paragraphs.is_empty() {
             self.paragraphs.push(Paragraph::new_body());
         }
@@ -998,9 +1143,11 @@ impl Document {
         caret: Caret,
         new_paras: Vec<Paragraph>,
     ) {
+        let inserted_chars = new_paras.iter().map(Paragraph::char_len).sum::<usize>();
         self.begin_edit(caret);
         let insert_pos = (after + 1).min(self.paragraphs.len());
         self.paragraphs.splice(insert_pos..insert_pos, new_paras);
+        self.total_chars += inserted_chars;
         self.commit();
     }
 
@@ -1033,6 +1180,7 @@ fn decrement_paragraph_indent(paragraph: &mut Paragraph) {
             paragraph.style.indent = paragraph.style.indent.saturating_sub(1);
         }
     }
+    paragraph.touch_layout();
 }
 
 /// Return the character range that removes one visual indentation level from
@@ -1123,15 +1271,25 @@ fn insert_text_at_offset_with_style(
     if s.is_empty() {
         return;
     }
+    let inserted_chars = s.chars().count();
     if para.runs.is_empty() {
-        para.runs.push(TextRun {
-            text: s.to_string(),
+        para.char_len += inserted_chars;
+        Arc::make_mut(&mut para.runs).push(TextRun {
+            text: Arc::new(s.to_string()),
             style,
         });
+        para.touch_layout();
         return;
     }
 
     let target = offset.min(para.char_len());
+    if target == para.char_len() && para.runs.last().is_some_and(|run| run.style == style) {
+        let runs = Arc::make_mut(&mut para.runs);
+        Arc::make_mut(&mut runs.last_mut().expect("checked above").text).push_str(s);
+        para.char_len += inserted_chars;
+        para.touch_layout();
+        return;
+    }
     let mut position = 0usize;
     for index in 0..para.runs.len() {
         let run_len = para.runs[index].text.chars().count();
@@ -1143,37 +1301,40 @@ fn insert_text_at_offset_with_style(
         let local_offset = target - position;
         let byte_offset = char_to_byte_offset(&para.runs[index].text, local_offset);
         if para.runs[index].style == style {
-            para.runs[index].text.insert_str(byte_offset, s);
+            para.char_len += inserted_chars;
+            let runs = Arc::make_mut(&mut para.runs);
+            Arc::make_mut(&mut runs[index].text).insert_str(byte_offset, s);
+            para.touch_layout();
             return;
         }
 
         // Only a style boundary needs a local run split. Move the existing run
         // out instead of cloning the entire paragraph.
-        let mut original = para.runs.remove(index);
+        let mut original = Arc::make_mut(&mut para.runs).remove(index);
         let original_style = original.style.clone();
-        let right = original.text.split_off(byte_offset);
+        let right = Arc::make_mut(&mut original.text).split_off(byte_offset);
         let mut replacement = Vec::with_capacity(3);
         if !original.text.is_empty() {
             replacement.push(original);
         }
         replacement.push(TextRun {
-            text: s.to_string(),
+            text: Arc::new(s.to_string()),
             style,
         });
         if !right.is_empty() {
             replacement.push(TextRun {
-                text: right,
+                text: Arc::new(right),
                 style: original_style,
             });
         }
-        para.runs.splice(index..index, replacement);
+        Arc::make_mut(&mut para.runs).splice(index..index, replacement);
         para.normalize();
         return;
     }
 
     // Defensive fallback for a clamped offset after the final run.
-    para.runs.push(TextRun {
-        text: s.to_string(),
+    Arc::make_mut(&mut para.runs).push(TextRun {
+        text: Arc::new(s.to_string()),
         style,
     });
     para.normalize();
@@ -1186,13 +1347,41 @@ fn char_to_byte_offset(text: &str, char_offset: usize) -> usize {
         .unwrap_or(text.len())
 }
 
+fn char_range_to_byte_range(text: &str, start: usize, end: usize) -> (usize, usize) {
+    debug_assert!(start <= end);
+    let mut byte_start = if start == 0 { 0 } else { text.len() };
+    let mut byte_end = text.len();
+    for (char_index, (byte_index, _)) in text.char_indices().enumerate() {
+        if char_index == start {
+            byte_start = byte_index;
+        }
+        if char_index == end {
+            byte_end = byte_index;
+            break;
+        }
+    }
+    (byte_start, byte_end)
+}
+
 fn remove_chars_in_paragraph(para: &mut Paragraph, offset: usize, len: usize) {
     if len == 0 {
         return;
     }
+    if len == 1 && offset + 1 == para.char_len() {
+        let runs = Arc::make_mut(&mut para.runs);
+        if let Some(last) = runs.last_mut() {
+            Arc::make_mut(&mut last.text).pop();
+            if last.text.is_empty() {
+                runs.pop();
+            }
+            para.char_len -= 1;
+            para.touch_layout();
+            return;
+        }
+    }
     let end = offset.saturating_add(len);
     let mut position = 0usize;
-    for run in &mut para.runs {
+    for run in Arc::make_mut(&mut para.runs) {
         let run_len = run.text.chars().count();
         let run_start = position;
         let run_end = position + run_len;
@@ -1202,9 +1391,9 @@ fn remove_chars_in_paragraph(para: &mut Paragraph, offset: usize, len: usize) {
         }
         let local_start = offset.saturating_sub(run_start).min(run_len);
         let local_end = end.saturating_sub(run_start).min(run_len);
-        let byte_start = char_to_byte_offset(&run.text, local_start);
-        let byte_end = char_to_byte_offset(&run.text, local_end);
-        run.text.replace_range(byte_start..byte_end, "");
+        let (byte_start, byte_end) =
+            char_range_to_byte_range(run.text.as_str(), local_start, local_end);
+        Arc::make_mut(&mut run.text).replace_range(byte_start..byte_end, "");
     }
     para.normalize();
 }
@@ -1219,14 +1408,14 @@ where
     }
     let (before, rest) = split_paragraph_at(para, start);
     let (mut mid, after) = split_paragraph_at(&rest, end - start);
-    for r in &mut mid.runs {
+    for r in Arc::make_mut(&mut mid.runs) {
         f(&mut r.style);
     }
     let mut runs = Vec::with_capacity(before.runs.len() + mid.runs.len() + after.runs.len());
-    runs.extend(before.runs);
-    runs.extend(mid.runs);
-    runs.extend(after.runs);
-    para.runs = runs;
+    runs.extend(before.runs.iter().cloned());
+    runs.extend(mid.runs.iter().cloned());
+    runs.extend(after.runs.iter().cloned());
+    para.runs = Arc::new(runs);
     para.normalize();
 }
 
@@ -1234,17 +1423,14 @@ where
 fn slice_paragraph(para: &Paragraph, start: usize, end: usize) -> Paragraph {
     let (_before, rest) = split_paragraph_at(para, start);
     let (mid, _after) = split_paragraph_at(&rest, end - start);
-    Paragraph {
-        style: para.style.clone(),
-        runs: mid.runs,
-    }
+    mid
 }
 
 /// Style in effect just before `offset` (used when inserting new chars so they
 /// inherit the surrounding style). Falls back to default at offset 0.
 fn current_style_at(para: &Paragraph, offset: usize) -> TextStyle {
     let mut pos = 0usize;
-    for r in &para.runs {
+    for r in para.runs.iter() {
         let len = r.text.chars().count();
         if pos + len >= offset && offset > 0 {
             return r.style.clone();
@@ -1265,6 +1451,32 @@ fn current_style_at(para: &Paragraph, offset: usize) -> TextStyle {
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "manual performance benchmark"]
+    fn benchmark_large_document_grouped_typing() {
+        let mut source = String::with_capacity(800_000);
+        for _ in 0..10_000 {
+            source.push_str("The quick brown fox jumps over the lazy dog 中文😀\n");
+        }
+        source.pop();
+        let mut document = Document::from_plain_text(&source);
+        let mut caret = document.end_caret();
+        let style = TextStyle::default();
+
+        let started = std::time::Instant::now();
+        for _ in 0..1_000 {
+            caret = document.edit_replace_with_style(Selection::caret_only(caret), "x", &style);
+        }
+        let elapsed = started.elapsed();
+        eprintln!(
+            "grouped typing: 1000 chars / 10000 paragraphs = {:?} ({:?}/char)",
+            elapsed,
+            elapsed / 1_000
+        );
+        assert_eq!(document.undo_stack.len(), 1);
+        assert_cached_total_chars(&document);
+    }
 
     fn para(idx: usize, off: usize) -> Caret {
         Caret {
@@ -1291,6 +1503,11 @@ mod tests {
         d.paragraph(idx).map(|p| p.text()).unwrap_or_default()
     }
 
+    fn assert_cached_total_chars(d: &Document) {
+        let actual = d.paragraphs.iter().map(Paragraph::char_len).sum::<usize>();
+        assert_eq!(d.total_chars(), actual);
+    }
+
     // ---- construction & basic accessors ----
 
     #[test]
@@ -1301,6 +1518,13 @@ mod tests {
         assert_eq!(d.total_chars(), 0);
         assert!(d.paragraph(0).unwrap().runs.is_empty());
         assert!(!d.dirty(), "fresh document should not be dirty");
+    }
+
+    #[test]
+    fn independently_loaded_documents_have_distinct_cache_generations() {
+        let first = Document::from_plain_text("first");
+        let second = Document::from_plain_text("second");
+        assert_ne!(first.generation(), second.generation());
     }
 
     #[test]
@@ -1323,6 +1547,29 @@ mod tests {
         assert_eq!(d.paragraph_count(), 2);
         assert_eq!(para_text(&d, 0), "hi");
         assert_eq!(para_text(&d, 1), "");
+    }
+
+    #[test]
+    fn cached_total_chars_tracks_text_and_structural_edits() {
+        let mut d = doc_from_lines("ab\n中😀\nxyz");
+        assert_cached_total_chars(&d);
+
+        d.edit_insert(para(0, 1), "你\nQ");
+        assert_cached_total_chars(&d);
+
+        d.edit_delete_selection(sel2(para(0, 1), para(2, 1)));
+        assert_cached_total_chars(&d);
+
+        d.duplicate_selected_paragraphs(Selection::caret_only(para(0, 0)), 1);
+        assert_cached_total_chars(&d);
+
+        d.convert_paragraph_to_divider(0, Caret::ZERO);
+        assert_cached_total_chars(&d);
+
+        d.undo();
+        assert_cached_total_chars(&d);
+        d.redo();
+        assert_cached_total_chars(&d);
     }
 
     // ---- caret clamping ----
@@ -1491,11 +1738,11 @@ mod tests {
         let p = d.paragraph(0).unwrap();
         // Expect runs: "h"(normal) "ell"(bold) "o"(normal).
         assert_eq!(p.runs.len(), 3);
-        assert_eq!(p.runs[0].text, "h");
+        assert_eq!(p.runs[0].text.as_str(), "h");
         assert!(!p.runs[0].style.bold);
-        assert_eq!(p.runs[1].text, "ell");
+        assert_eq!(p.runs[1].text.as_str(), "ell");
         assert!(p.runs[1].style.bold);
-        assert_eq!(p.runs[2].text, "o");
+        assert_eq!(p.runs[2].text.as_str(), "o");
         assert!(!p.runs[2].style.bold);
     }
 
@@ -1504,12 +1751,12 @@ mod tests {
         let mut p = Paragraph::new_body();
         // Two adjacent runs with identical style should merge.
         let s = TextStyle::default();
-        p.runs.push(TextRun {
-            text: "foo".into(),
+        Arc::make_mut(&mut p.runs).push(TextRun {
+            text: Arc::new("foo".to_owned()),
             style: s.clone(),
         });
-        p.runs.push(TextRun {
-            text: "bar".into(),
+        Arc::make_mut(&mut p.runs).push(TextRun {
+            text: Arc::new("bar".to_owned()),
             style: s.clone(),
         });
         p.normalize();
@@ -1520,12 +1767,12 @@ mod tests {
     #[test]
     fn normalize_prunes_empty_runs() {
         let mut p = Paragraph::new_body();
-        p.runs.push(TextRun {
-            text: "".into(),
+        Arc::make_mut(&mut p.runs).push(TextRun {
+            text: Arc::new(String::new()),
             style: TextStyle::default(),
         });
-        p.runs.push(TextRun {
-            text: "x".into(),
+        Arc::make_mut(&mut p.runs).push(TextRun {
+            text: Arc::new("x".to_owned()),
             style: TextStyle::default(),
         });
         p.normalize();
@@ -1539,7 +1786,7 @@ mod tests {
         // Select entire content.
         d.apply_style(sel2(para(0, 0), para(1, 2)), |s| s.italic = true);
         for p in &d.paragraphs {
-            for r in &p.runs {
+            for r in p.runs.iter() {
                 assert!(r.style.italic, "all runs should be italic");
             }
         }
@@ -1703,7 +1950,7 @@ mod tests {
     #[test]
     fn move_selected_paragraphs_preserves_selection_and_rich_content() {
         let mut d = doc_from_lines("one\ntwo\nthree");
-        d.paragraphs[1].runs[0].style.bold = true;
+        Arc::make_mut(&mut d.paragraphs[1].runs)[0].style.bold = true;
         let selection = Selection::caret_only(para(1, 2));
 
         let moved = d.move_selected_paragraphs(selection, -1);
@@ -1808,6 +2055,35 @@ mod tests {
         assert_eq!(d.to_plain_text(), "");
         d.redo();
         assert_eq!(d.to_plain_text(), "a中😀z");
+    }
+
+    #[test]
+    fn undo_snapshot_shares_untouched_run_and_text_storage() {
+        let mut d = doc_from_lines("first\nsecond\nthird");
+        d.edit_insert(para(0, 5), "!");
+        let snapshot = &d.undo_stack[0].document;
+
+        assert!(
+            !Arc::ptr_eq(&d.paragraphs[0].runs, &snapshot.paragraphs[0].runs),
+            "the edited paragraph must detach from its snapshot"
+        );
+        assert!(Arc::ptr_eq(
+            &d.paragraphs[1].runs,
+            &snapshot.paragraphs[1].runs
+        ));
+        assert!(Arc::ptr_eq(
+            &d.paragraphs[1].runs[0].text,
+            &snapshot.paragraphs[1].runs[0].text
+        ));
+    }
+
+    #[test]
+    fn undo_capacity_is_full_for_small_docs_and_memory_bounded_for_large_docs() {
+        assert_eq!(undo_capacity(1), MAX_UNDO);
+        assert_eq!(undo_capacity(100), MAX_UNDO);
+
+        let huge_document = MAX_UNDO_TABLE_BYTES / size_of::<Paragraph>() + 1;
+        assert_eq!(undo_capacity(huge_document), 1);
     }
 
     #[test]
@@ -1941,43 +2217,36 @@ mod tests {
 /// Each side preserves the paragraph's block style. The original paragraph is
 /// not mutated.
 fn split_paragraph_at(para: &Paragraph, offset: usize) -> (Paragraph, Paragraph) {
-    let mut left = Paragraph {
-        style: para.style.clone(),
-        runs: Vec::new(),
-    };
-    let mut right = Paragraph {
-        style: para.style.clone(),
-        runs: Vec::new(),
-    };
+    let mut left_runs = Vec::new();
+    let mut right_runs = Vec::new();
     let mut pos = 0usize;
-    let mut consumed_all_left = false;
-    for r in &para.runs {
-        let chars: Vec<char> = r.text.chars().collect();
-        let len = chars.len();
+    for r in para.runs.iter() {
+        let len = r.text.chars().count();
         let run_start = pos;
         let run_end = pos + len;
         if run_end <= offset {
             // Entirely left.
-            left.runs.push(r.clone());
+            left_runs.push(r.clone());
         } else if run_start >= offset {
             // Entirely right.
-            right.runs.push(r.clone());
+            right_runs.push(r.clone());
         } else {
             // Split this run.
             let split_at = offset - run_start;
-            left.runs.push(TextRun {
-                text: chars[..split_at].iter().collect(),
+            let byte_offset = char_to_byte_offset(r.text.as_str(), split_at);
+            left_runs.push(TextRun {
+                text: Arc::new(r.text[..byte_offset].to_string()),
                 style: r.style.clone(),
             });
-            right.runs.push(TextRun {
-                text: chars[split_at..].iter().collect(),
+            right_runs.push(TextRun {
+                text: Arc::new(r.text[byte_offset..].to_string()),
                 style: r.style.clone(),
             });
-            consumed_all_left = true;
         }
         pos = run_end;
-        let _ = consumed_all_left;
     }
-    let _ = offset;
-    (left, right)
+    (
+        Paragraph::from_parts(para.style.clone(), left_runs),
+        Paragraph::from_parts(para.style.clone(), right_runs),
+    )
 }

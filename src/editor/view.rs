@@ -1,16 +1,38 @@
 //! View state for the WYSIWYG editor: caret, selection, scroll, blink.
 
-use crate::doc::{Caret, Paragraph, Selection};
-use egui::{Color32, Galley, Rect};
+use crate::doc::{Align, Caret, ParagraphKind, Selection};
+use egui::{Color32, Galley, Pos2, Rect, Vec2};
 use std::sync::Arc;
 
-/// Shaped text for one paragraph. Paragraph equality is considerably cheaper
-/// than asking the font system to shape every glyph again on every frame.
+/// Shaped text for one paragraph. A monotonic revision makes cache validation
+/// O(1); cloning/comparing the paragraph here would still scan all text on
+/// every caret-blink frame.
 #[derive(Clone)]
 pub(crate) struct ParagraphLayoutCache {
-    pub source: Paragraph,
+    pub source_revision: u64,
     pub text_width_bits: u32,
     pub galley: Arc<Galley>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ParaLayoutEntry {
+    pub index: usize,
+    pub origin: Pos2,
+    pub size: Vec2,
+    pub galley: Arc<Galley>,
+    pub marker_text: String,
+    pub chrome_left: f32,
+    pub block_kind: ParagraphKind,
+    pub block_align: Align,
+    pub marked: bool,
+    pub text_origin: Pos2,
+}
+
+#[derive(Clone)]
+pub(crate) struct DocumentLayoutCache {
+    pub document_generation: u64,
+    pub geometry_bits: [u32; 4],
+    pub entries: Arc<Vec<ParaLayoutEntry>>,
 }
 
 /// Visual theme for the editor surface.
@@ -92,6 +114,9 @@ pub struct ViewState {
     /// Persistent shaped-text cache. Entries are validated against the source
     /// paragraph and available width before reuse.
     pub(crate) layout_cache: Vec<Option<ParagraphLayoutCache>>,
+    /// Fully resolved paragraph positions. Reused wholesale on blink/repaint
+    /// frames when the document, width, origin and scroll offset are stable.
+    pub(crate) document_layout_cache: Option<DocumentLayoutCache>,
     /// Last frame's content rect.
     pub content_rect: Rect,
     /// Pending click count for multi-click (word/paragraph select).
@@ -114,6 +139,7 @@ impl Default for ViewState {
             preferred_x: None,
             has_focus: false,
             layout_cache: Vec::new(),
+            document_layout_cache: None,
             content_rect: Rect::NOTHING,
             click_count: 0,
             preedit: None,

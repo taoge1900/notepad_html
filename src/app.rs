@@ -2,13 +2,13 @@
 //! file open/save (HTML + plain text), and a formatting palette.
 
 use crate::doc::ParagraphKind;
-use crate::editor::{Editor, EditorTheme};
+use crate::editor::{font_choices, Editor, EditorTheme};
 use crate::encoding;
 use crate::html;
 use crate::workspace::{NoteEntry, Workspace};
 use egui::{
-    Color32, EventFilter, FontId, Key, Layout, Modifiers, PointerButton, RichText, TextStyle, Ui,
-    ViewportCommand,
+    Color32, EventFilter, FontFamily, FontId, Key, Layout, Modifiers, PointerButton, RichText,
+    TextStyle, Ui, ViewportCommand,
 };
 use rfd::FileDialog;
 use std::borrow::Cow;
@@ -49,6 +49,33 @@ enum LineEnding {
     Cr,
 }
 
+/// Which native dialog a worker thread is running for the main window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialogKind {
+    OpenFile,
+    SaveAs,
+    WorkspaceFolder,
+}
+
+/// How a [`FileDialog`] is completed once shown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialogMode {
+    PickFile,
+    PickFolder,
+    SaveFile,
+}
+
+/// A native dialog currently shown by a worker thread. rfd's blocking dialogs
+/// run their own native modal message pump; keeping that pump off the UI
+/// thread matters because a modal loop inside `update()` lets window messages
+/// re-enter eframe/winit event handling, which re-locks internal
+/// `std::sync::Mutex`es the same thread already holds — a self-deadlock that
+/// froze the window ("Not Responding", impossible to activate or close).
+struct PendingDialog {
+    kind: DialogKind,
+    rx: std::sync::mpsc::Receiver<(DialogKind, Option<PathBuf>)>,
+}
+
 pub struct NotepadHtmlApp {
     pub editor: Editor,
     theme: EditorTheme,
@@ -65,6 +92,9 @@ pub struct NotepadHtmlApp {
     /// Last explicitly chosen size. The compact toolbar shows one size control
     /// instead of four visually repetitive buttons.
     font_size: f32,
+    /// Last explicitly chosen editor font; drives the toolbar font menu's
+    /// checkmark and label. Kept in sync with the editor's carry style.
+    font_family: FontFamily,
     show_about: bool,
     /// Toolbar flash message (status).
     flash: Option<String>,
@@ -90,6 +120,8 @@ pub struct NotepadHtmlApp {
     /// Keeping it fixed makes the floating formatting controls easy to click;
     /// following the live pointer would make the toolbar run away from it.
     selection_toolbar_anchor: Option<egui::Pos2>,
+    /// Native dialog in flight on a worker thread, polled each frame.
+    pending_dialog: Option<PendingDialog>,
 }
 
 impl NotepadHtmlApp {
@@ -166,6 +198,7 @@ impl NotepadHtmlApp {
             font_color: Color32::from_rgb(0xE0, 0x39, 0x2B),
             highlight: Color32::from_rgb(0xFF, 0xF0, 0x59),
             font_size: 15.0,
+            font_family: FontFamily::Monospace,
             show_about: false,
             flash: None,
             workspace: Workspace::default(),
@@ -179,6 +212,7 @@ impl NotepadHtmlApp {
             cached_total_chars: 0,
             sidebar_focus_request: None,
             selection_toolbar_anchor: None,
+            pending_dialog: None,
         }
     }
 
@@ -525,7 +559,75 @@ impl NotepadHtmlApp {
             .or_else(load_last_workspace_folder)
     }
 
+    /// Show `dialog` on a worker thread and record the result channel. The
+    /// result is applied by [`Self::poll_dialog_result`] on a later frame.
+    fn spawn_dialog(&mut self, kind: DialogKind, dialog: FileDialog, mode: DialogMode) {
+        if self.pending_dialog.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = match mode {
+                DialogMode::PickFile => dialog.pick_file(),
+                DialogMode::PickFolder => dialog.pick_folder(),
+                DialogMode::SaveFile => dialog.save_file(),
+            };
+            let _ = tx.send((kind, result));
+        });
+        self.pending_dialog = Some(PendingDialog { kind, rx });
+    }
+
+    /// Apply a finished native dialog's result. Runs each frame so the modal
+    /// dialog never executes inside the UI thread's event processing.
+    fn poll_dialog_result(&mut self, ctx: &egui::Context) {
+        let Some(pending) = &self.pending_dialog else {
+            return;
+        };
+        // Keep waking the UI thread so the result is picked up promptly even
+        // when the window is otherwise idle.
+        ctx.request_repaint_after(Duration::from_millis(150));
+        let (kind, result) = match pending.rx.try_recv() {
+            Ok(pair) => pair,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => (pending.kind, None),
+        };
+        self.pending_dialog = None;
+        match kind {
+            DialogKind::OpenFile => {
+                if let Some(p) = result {
+                    if !self.save_before_replacing_document() {
+                        return;
+                    }
+                    if let Err(e) = self.open_path(p) {
+                        self.flash = Some(format!("Open failed: {}", e));
+                    }
+                }
+            }
+            DialogKind::SaveAs => {
+                if let Some(p) = result {
+                    self.write_to(p);
+                }
+            }
+            DialogKind::WorkspaceFolder => {
+                if let Some(folder) = result {
+                    if !self.save_before_replacing_document() {
+                        return;
+                    }
+                    let has_notes = self.open_workspace_folder(folder, true);
+                    self.flash = Some(if has_notes {
+                        "Folder opened".to_string()
+                    } else {
+                        "Folder is empty".to_string()
+                    });
+                }
+            }
+        }
+    }
+
     fn choose_workspace_folder(&mut self) {
+        if self.pending_dialog.is_some() {
+            return;
+        }
         let mut dialog = FileDialog::new();
         if let Some(folder) = self
             .workspace
@@ -536,34 +638,19 @@ impl NotepadHtmlApp {
         {
             dialog = dialog.set_directory(folder);
         }
-        let Some(folder) = dialog.pick_folder() else {
-            return;
-        };
-        if !self.save_before_replacing_document() {
-            return;
-        }
-        let has_notes = self.open_workspace_folder(folder, true);
-        self.flash = Some(if has_notes {
-            "Folder opened".to_string()
-        } else {
-            "Folder is empty".to_string()
-        });
+        self.spawn_dialog(DialogKind::WorkspaceFolder, dialog, DialogMode::PickFolder);
     }
 
     fn open_dialog(&mut self) {
+        if self.pending_dialog.is_some() {
+            return;
+        }
         let mut dialog =
             FileDialog::new().add_filter("Documents", &["html", "htm", "txt", "md", "log"]);
         if let Some(folder) = self.dialog_start_folder() {
             dialog = dialog.set_directory(folder);
         }
-        if let Some(p) = dialog.pick_file() {
-            if !self.save_before_replacing_document() {
-                return;
-            }
-            if let Err(e) = self.open_path(p) {
-                self.flash = Some(format!("Open failed: {}", e));
-            }
-        }
+        self.spawn_dialog(DialogKind::OpenFile, dialog, DialogMode::PickFile);
     }
 
     /// Returns true if saved.
@@ -576,6 +663,9 @@ impl NotepadHtmlApp {
     }
 
     fn save_as(&mut self) -> bool {
+        if self.pending_dialog.is_some() {
+            return false;
+        }
         let mut dlg = FileDialog::new();
         if let Some(folder) = self.dialog_start_folder() {
             dlg = dlg.set_directory(folder);
@@ -604,11 +694,8 @@ impl NotepadHtmlApp {
                     .set_file_name("note.html");
             }
         }
-        if let Some(p) = dlg.save_file() {
-            self.write_to(p)
-        } else {
-            false
-        }
+        self.spawn_dialog(DialogKind::SaveAs, dlg, DialogMode::SaveFile);
+        true
     }
 
     fn write_to(&mut self, path: PathBuf) -> bool {
@@ -763,6 +850,7 @@ impl NotepadHtmlApp {
 impl eframe::App for NotepadHtmlApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_close_request(ctx);
+        self.poll_dialog_result(ctx);
 
         // Window title reflects file name + dirty flag, but native viewport
         // commands only need to be sent when that value actually changes.
@@ -1038,6 +1126,28 @@ impl NotepadHtmlApp {
             self.inline_style_controls(ui);
 
             ui.separator();
+
+            // Font family: mixed Consolas+CJK stacks sit unevenly for some
+            // users, and single-script fonts (SimSun, SimHei, YaHei) render
+            // Chinese and Latin on one shared baseline.
+            let font_label = font_choices()
+                .iter()
+                .find(|choice| choice.family == self.font_family)
+                .map(|choice| choice.short)
+                .unwrap_or("Aa");
+            let font_menu = toolbar_menu_button(ui, [78.0, FORMAT_BUTTON_SIZE[1]], font_label, |ui| {
+                for choice in font_choices() {
+                    if ui
+                        .selectable_label(self.font_family == choice.family, choice.label)
+                        .clicked()
+                    {
+                        self.font_family = choice.family.clone();
+                        self.editor.set_font_family(choice.family.clone());
+                        ui.close_menu();
+                    }
+                }
+            });
+            font_menu.response.on_hover_text("字体 Font");
 
             // One compact selector replaces four adjacent size buttons.
             let size_menu = toolbar_menu_button(

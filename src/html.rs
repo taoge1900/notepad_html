@@ -13,6 +13,8 @@
 
 use crate::doc::{Align, Document, Paragraph, ParagraphKind, ParagraphStyle, TextRun, TextStyle};
 use egui::{Color32, FontFamily};
+use std::fmt::Write as _;
+use std::sync::Arc;
 
 // --------------------------- EXPORT ---------------------------
 
@@ -23,7 +25,7 @@ pub fn export_html(doc: &Document) -> String {
     out.push_str("<meta charset=\"utf-8\">\n");
     out.push_str("<meta name=\"generator\" content=\"notepad_html\">\n");
     out.push_str("<title>");
-    out.push_str(&html_escape(&doc_title(doc)));
+    append_html_escaped(&mut out, &doc_title(doc));
     out.push_str("</title>\n");
     out.push_str("<style>\n");
     out.push_str(DEFAULT_CSS);
@@ -82,10 +84,31 @@ pub fn export_html(doc: &Document) -> String {
 
 pub fn doc_title(doc: &Document) -> String {
     for p in &doc.paragraphs {
-        let t = p.text();
-        let trimmed = t.trim();
-        if !trimmed.is_empty() {
-            return trimmed.chars().take(80).collect();
+        let mut title = String::with_capacity(96);
+        let mut pending_whitespace = String::new();
+        let mut title_chars = 0usize;
+        for ch in p.chars().skip_while(|ch| ch.is_whitespace()) {
+            if ch.is_whitespace() {
+                if title_chars + pending_whitespace.chars().count() < 80 {
+                    pending_whitespace.push(ch);
+                }
+                continue;
+            }
+            for whitespace in pending_whitespace.drain(..) {
+                if title_chars == 80 {
+                    return title;
+                }
+                title.push(whitespace);
+                title_chars += 1;
+            }
+            if title_chars == 80 {
+                return title;
+            }
+            title.push(ch);
+            title_chars += 1;
+        }
+        if !title.is_empty() {
+            return title;
         }
     }
     "Untitled".to_string()
@@ -98,21 +121,15 @@ fn export_paragraph(p: &Paragraph, out: &mut String) {
         out.push_str(">\n");
         return;
     }
-    let (tag, extra_class) = block_tag(&p.style.kind);
-    let mut attrs = String::new();
-    append_block_style_attrs(p, &mut attrs);
-    if let Some(cls) = extra_class {
-        attrs.push_str(&format!(" class=\"{}\"", cls));
-    }
+    let tag = block_tag(&p.style.kind);
     out.push('<');
     out.push_str(tag);
-    out.push_str(&attrs);
+    append_block_style_attrs(p, out);
     out.push('>');
-    let body = paragraph_body_html(p);
-    if body.is_empty() {
+    if p.runs.is_empty() {
         out.push_str("<br>");
     } else {
-        out.push_str(&body);
+        append_paragraph_body_html(p, out);
     }
     out.push_str("</");
     out.push_str(tag);
@@ -126,37 +143,31 @@ fn export_list_item(p: &Paragraph, value: Option<u32>, out: &mut String) {
         _ => return,
     };
     out.push_str("  <li class=\"");
-    out.push_str(&list_class(kind, level));
+    let _ = write!(out, "np5-{kind}-{level}");
     out.push('"');
     if let Some(value) = value {
-        out.push_str(&format!(" value=\"{}\"", value));
+        let _ = write!(out, " value=\"{value}\"");
     }
     append_block_style_attrs(p, out);
     out.push('>');
-    let body = paragraph_body_html(p);
-    if body.is_empty() {
+    if p.runs.is_empty() {
         out.push_str("<br>");
     } else {
-        out.push_str(&body);
+        append_paragraph_body_html(p, out);
     }
     out.push_str("</li>\n");
 }
 
-fn block_tag(kind: &ParagraphKind) -> (&'static str, Option<String>) {
+fn block_tag(kind: &ParagraphKind) -> &'static str {
     match kind {
-        ParagraphKind::Heading1 => ("h1", None),
-        ParagraphKind::Heading2 => ("h2", None),
-        ParagraphKind::Heading3 => ("h3", None),
-        ParagraphKind::Quote => ("blockquote", None),
-        ParagraphKind::Bullet { level } => ("li", Some(list_class("ul", *level))),
-        ParagraphKind::Numbered { level } => ("li", Some(list_class("ol", *level))),
-        ParagraphKind::Body => ("p", None),
-        ParagraphKind::Divider => ("hr", None),
+        ParagraphKind::Heading1 => "h1",
+        ParagraphKind::Heading2 => "h2",
+        ParagraphKind::Heading3 => "h3",
+        ParagraphKind::Quote => "blockquote",
+        ParagraphKind::Bullet { .. } | ParagraphKind::Numbered { .. } => "li",
+        ParagraphKind::Body => "p",
+        ParagraphKind::Divider => "hr",
     }
-}
-
-fn list_class(kind: &str, level: u8) -> String {
-    format!("np5-{}-{}", kind, level)
 }
 
 fn align_str(a: Align) -> &'static str {
@@ -181,14 +192,14 @@ fn append_block_style_attrs(p: &Paragraph, out: &mut String) {
                 out.push(';');
             }
             out.push_str("margin-left:");
-            out.push_str(&(u16::from(p.style.indent) * 26).to_string());
+            let _ = write!(out, "{}", u16::from(p.style.indent) * 26);
             out.push_str("px");
         }
         out.push('"');
     }
     if has_indent {
         out.push_str(" data-np5-indent=\"");
-        out.push_str(&p.style.indent.to_string());
+        let _ = write!(out, "{}", p.style.indent);
         out.push('"');
     }
     if p.style.marked {
@@ -196,56 +207,94 @@ fn append_block_style_attrs(p: &Paragraph, out: &mut String) {
     }
 }
 
-fn paragraph_body_html(p: &Paragraph) -> String {
-    let mut s = String::new();
-    for r in &p.runs {
-        s.push_str(&run_html(r));
+fn append_paragraph_body_html(p: &Paragraph, out: &mut String) {
+    for r in p.runs.iter() {
+        append_run_html(r, out);
     }
-    s
 }
 
-fn run_html(r: &TextRun) -> String {
-    let inner = html_escape(&r.text);
-    let mut styles: Vec<String> = Vec::new();
+fn append_run_html(r: &TextRun, out: &mut String) {
+    out.push_str("<span style=\"");
+    let mut needs_separator = false;
+    let mut push_static_style = |style: &'static str, out: &mut String| {
+        if needs_separator {
+            out.push(';');
+        }
+        out.push_str(style);
+        needs_separator = true;
+    };
     if r.style.bold {
-        styles.push("font-weight:bold".to_string());
+        push_static_style("font-weight:bold", out);
     }
     if r.style.italic {
-        styles.push("font-style:italic".to_string());
+        push_static_style("font-style:italic", out);
     }
     if r.style.underline {
-        styles.push("text-decoration:underline".to_string());
+        push_static_style("text-decoration:underline", out);
     }
     if r.style.strikethrough {
-        styles.push("text-decoration:line-through".to_string());
+        push_static_style("text-decoration:line-through", out);
     }
     if r.style.size > 0.0 {
-        styles.push(format!("font-size:{}pt", r.style.size));
+        if needs_separator {
+            out.push(';');
+        }
+        let _ = write!(out, "font-size:{}pt", r.style.size);
+        needs_separator = true;
     }
     if let Some(c) = r.style.color {
-        styles.push(format!("color:{}", color_hex(c)));
+        if needs_separator {
+            out.push(';');
+        }
+        out.push_str("color:");
+        append_color_hex(out, c);
+        needs_separator = true;
     }
     if let Some(c) = r.style.background {
-        styles.push(format!("background-color:{}", color_hex(c)));
+        if needs_separator {
+            out.push(';');
+        }
+        out.push_str("background-color:");
+        append_color_hex(out, c);
+        needs_separator = true;
     }
-    let family = match r.style.family {
+    let family = match &r.style.family {
         FontFamily::Monospace => "monospace,'Consolas','Courier New'",
+        FontFamily::Name(name) => match &**name {
+            "SimSun" => "'SimSun','宋体',serif",
+            "SimHei" => "'SimHei','黑体',sans-serif",
+            "YaHei" => "'Microsoft YaHei','微软雅黑',sans-serif",
+            _ => "inherit",
+        },
         _ => "inherit",
     };
-    styles.push(format!("font-family:{}", family));
-
-    if styles.is_empty() {
-        return inner;
+    if needs_separator {
+        out.push(';');
     }
-    format!("<span style=\"{}\">{}</span>", styles.join(";"), inner)
+    out.push_str("font-family:");
+    out.push_str(family);
+    out.push_str("\">");
+    append_html_escaped(out, r.text.as_str());
+    out.push_str("</span>");
 }
 
 fn color_hex(c: Color32) -> String {
-    format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b())
+    let mut out = String::with_capacity(7);
+    append_color_hex(&mut out, c);
+    out
+}
+
+fn append_color_hex(out: &mut String, c: Color32) {
+    let _ = write!(out, "#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b());
 }
 
 fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
+    append_html_escaped(&mut out, s);
+    out
+}
+
+fn append_html_escaped(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -255,7 +304,6 @@ fn html_escape(s: &str) -> String {
             c => out.push(c),
         }
     }
-    out
 }
 
 const DEFAULT_CSS: &str = "body{font-family:'Segoe UI',Arial,sans-serif;font-size:14pt;line-height:1.55;color:#222;background:#fff;max-width:820px;margin:24px auto;padding:0 16px;}
@@ -284,7 +332,7 @@ pub fn import_html(html: &str) -> Document {
 }
 
 #[derive(Debug, Clone)]
-enum Token {
+enum Token<'a> {
     OpenTag {
         name: String,
         attrs: Vec<(String, String)>,
@@ -293,32 +341,30 @@ enum Token {
     CloseTag {
         name: String,
     },
-    Text(String),
+    Text(&'a str),
     Comment,
     Doctype,
 }
 
-fn tokenize(src: &str, mut emit: impl FnMut(Token)) {
-    let chars: Vec<char> = src.chars().collect();
+fn tokenize(src: &str, mut emit: impl FnMut(Token<'_>)) {
+    let bytes = src.as_bytes();
     let mut i = 0usize;
-    let n = chars.len();
+    let n = bytes.len();
     while i < n {
-        let c = chars[i];
-        if c == '<' {
+        if bytes[i] == b'<' {
             // Tag.
-            if src_starts(&chars, i, "<!--") {
-                // Skip to -->
-                if let Some(end) = find_sub(&chars, i, "-->") {
-                    i = end;
+            if bytes[i..].starts_with(b"<!--") {
+                if let Some(relative_end) = src[i + 4..].find("-->") {
+                    i += 4 + relative_end + 3;
                 } else {
                     i = n;
                 }
                 emit(Token::Comment);
                 continue;
             }
-            if src_starts_ins(&chars, i, "<!doctype") {
-                if let Some(end) = find_char(&chars, i, '>') {
-                    i = end;
+            if starts_with_ascii_case_insensitive(bytes, i, b"<!doctype") {
+                if let Some(relative_end) = bytes[i..].iter().position(|&byte| byte == b'>') {
+                    i += relative_end + 1;
                 } else {
                     i = n;
                 }
@@ -326,89 +372,87 @@ fn tokenize(src: &str, mut emit: impl FnMut(Token)) {
                 continue;
             }
             // Closing tag?
-            if i + 1 < n && chars[i + 1] == '/' {
+            if i + 1 < n && bytes[i + 1] == b'/' {
                 let mut j = i + 2;
                 let start = j;
-                while j < n && chars[j] != '>' {
+                while j < n && bytes[j] != b'>' {
                     j += 1;
                 }
-                let name: String = chars[start..j].iter().collect();
                 emit(Token::CloseTag {
-                    name: name.trim().to_lowercase(),
+                    name: src[start..j].trim().to_ascii_lowercase(),
                 });
-                i = j + 1;
+                i = (j + 1).min(n);
                 continue;
             }
             // Opening tag.
             let mut j = i + 1;
             let name_start = j;
-            while j < n && !chars[j].is_whitespace() && chars[j] != '>' && chars[j] != '/' {
+            while j < n && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' && bytes[j] != b'/' {
                 j += 1;
             }
-            let name: String = chars[name_start..j].iter().collect();
-            let name = name.to_lowercase();
+            let name = src[name_start..j].to_ascii_lowercase();
             // Parse attributes until '>' or '/>'.
             let mut attrs: Vec<(String, String)> = Vec::new();
             let mut self_closing = false;
-            while j < n && chars[j] != '>' {
-                if chars[j] == '/' {
+            while j < n && bytes[j] != b'>' {
+                if bytes[j] == b'/' {
                     self_closing = true;
                     j += 1;
                     continue;
                 }
-                if chars[j].is_whitespace() {
+                if bytes[j].is_ascii_whitespace() {
                     j += 1;
                     continue;
                 }
                 // Attribute name.
                 let a_start = j;
                 while j < n
-                    && !chars[j].is_whitespace()
-                    && chars[j] != '='
-                    && chars[j] != '>'
-                    && chars[j] != '/'
+                    && !bytes[j].is_ascii_whitespace()
+                    && bytes[j] != b'='
+                    && bytes[j] != b'>'
+                    && bytes[j] != b'/'
                 {
                     j += 1;
                 }
-                let aname: String = chars[a_start..j].iter().collect::<String>().to_lowercase();
+                let aname = src[a_start..j].to_ascii_lowercase();
                 let mut aval = String::new();
                 // Skip ws.
-                while j < n && chars[j].is_whitespace() {
+                while j < n && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
-                if j < n && chars[j] == '=' {
+                if j < n && bytes[j] == b'=' {
                     j += 1;
-                    while j < n && chars[j].is_whitespace() {
+                    while j < n && bytes[j].is_ascii_whitespace() {
                         j += 1;
                     }
-                    if j < n && (chars[j] == '"' || chars[j] == '\'') {
-                        let q = chars[j];
+                    if j < n && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let quote = bytes[j];
                         j += 1;
                         let v_start = j;
-                        while j < n && chars[j] != q {
+                        while j < n && bytes[j] != quote {
                             j += 1;
                         }
-                        aval = chars[v_start..j].iter().collect();
+                        aval.push_str(&src[v_start..j]);
                         if j < n {
                             j += 1;
                         }
                     } else {
                         let v_start = j;
                         while j < n
-                            && !chars[j].is_whitespace()
-                            && chars[j] != '>'
-                            && chars[j] != '/'
+                            && !bytes[j].is_ascii_whitespace()
+                            && bytes[j] != b'>'
+                            && bytes[j] != b'/'
                         {
                             j += 1;
                         }
-                        aval = chars[v_start..j].iter().collect();
+                        aval.push_str(&src[v_start..j]);
                     }
                 }
                 if !aname.is_empty() {
                     attrs.push((aname, aval));
                 }
             }
-            if j < n && chars[j] == '>' {
+            if j < n && bytes[j] == b'>' {
                 j += 1;
             }
             // <br>, <hr>, <img> ... are self-closing by HTML rules.
@@ -418,92 +462,39 @@ fn tokenize(src: &str, mut emit: impl FnMut(Token)) {
             ) {
                 self_closing = true;
             }
-            emit(Token::OpenTag {
-                name: name.clone(),
-                attrs,
-                self_closing,
-            });
             // Raw-text elements: their textual content (CSS, JS, the title
             // string) is NOT document text — skip from here to the matching
             // close tag so it never reaches the parser as a Text run.
-            if !self_closing && is_raw_text_element(&name) {
-                if let Some(end) = find_close_tag(&chars, j, &name) {
-                    i = end;
-                } else {
-                    i = n;
-                }
+            let is_raw_text = !self_closing && is_raw_text_element(&name);
+            let raw_text_end = is_raw_text.then(|| find_close_tag(src, j, &name)).flatten();
+            let unterminated_raw_text = is_raw_text && raw_text_end.is_none();
+            emit(Token::OpenTag {
+                name,
+                attrs,
+                self_closing,
+            });
+            if let Some(end) = raw_text_end {
+                i = end;
+            } else if unterminated_raw_text {
+                i = n;
             } else {
                 i = j;
             }
         } else {
             // Text run until next '<'.
             let start = i;
-            while i < n && chars[i] != '<' {
-                i += 1;
-            }
-            let text: String = chars[start..i].iter().collect();
-            emit(Token::Text(text));
+            i = src[start..]
+                .find('<')
+                .map_or(n, |relative_end| start + relative_end);
+            emit(Token::Text(&src[start..i]));
         }
     }
 }
 
-fn src_starts(haystack: &[char], i: usize, needle: &str) -> bool {
-    let nc: Vec<char> = needle.chars().collect();
-    if i + nc.len() > haystack.len() {
-        return false;
-    }
-    for (k, c) in nc.iter().enumerate() {
-        if haystack[i + k] != *c {
-            return false;
-        }
-    }
-    true
-}
-
-fn src_starts_ins(haystack: &[char], i: usize, needle: &str) -> bool {
-    let nc: Vec<char> = needle.chars().collect();
-    if i + nc.len() > haystack.len() {
-        return false;
-    }
-    for (k, c) in nc.iter().enumerate() {
-        if haystack[i + k].to_ascii_lowercase() != *c {
-            return false;
-        }
-    }
-    true
-}
-
-fn find_sub(haystack: &[char], from: usize, needle: &str) -> Option<usize> {
-    let nc: Vec<char> = needle.chars().collect();
-    if from + nc.len() > haystack.len() {
-        return None;
-    }
-    let mut i = from;
-    while i + nc.len() <= haystack.len() {
-        let mut ok = true;
-        for (k, c) in nc.iter().enumerate() {
-            if haystack[i + k] != *c {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            return Some(i + nc.len());
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_char(haystack: &[char], from: usize, needle: char) -> Option<usize> {
-    let mut i = from;
-    while i < haystack.len() {
-        if haystack[i] == needle {
-            return Some(i + 1);
-        }
-        i += 1;
-    }
-    None
+fn starts_with_ascii_case_insensitive(haystack: &[u8], at: usize, needle: &[u8]) -> bool {
+    haystack
+        .get(at..at.saturating_add(needle.len()))
+        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(needle))
 }
 
 /// HTML elements whose content is raw text (not parsed as markup) and which
@@ -514,25 +505,24 @@ fn is_raw_text_element(name: &str) -> bool {
 
 /// Find the index just past the closing tag `</name>` starting from `from`.
 /// Case-insensitive on the tag name.
-fn find_close_tag(chars: &[char], from: usize, name: &str) -> Option<usize> {
-    let needle = format!("</{}", name);
-    let lc: Vec<char> = needle.chars().collect();
+fn find_close_tag(src: &str, from: usize, name: &str) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let name = name.as_bytes();
     let mut i = from;
-    while i + lc.len() <= chars.len() {
-        let mut ok = true;
-        for (k, c) in lc.iter().enumerate() {
-            if chars[i + k].to_ascii_lowercase() != *c {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            // Advance past the closing tag's '>'.
-            let mut j = i + lc.len();
-            while j < chars.len() && chars[j] != '>' {
-                j += 1;
-            }
-            return Some((j + 1).min(chars.len()));
+    while i < bytes.len() {
+        i += src[i..].find('<')?;
+        let name_start = i + 2;
+        let name_end = name_start + name.len();
+        let is_match = bytes.get(i + 1) == Some(&b'/')
+            && bytes
+                .get(name_start..name_end)
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
+            && bytes
+                .get(name_end)
+                .is_some_and(|byte| *byte == b'>' || *byte == b'/' || byte.is_ascii_whitespace());
+        if is_match {
+            let relative_end = bytes[name_end..].iter().position(|&byte| byte == b'>')?;
+            return Some(name_end + relative_end + 1);
         }
         i += 1;
     }
@@ -566,42 +556,43 @@ impl Parser {
     }
 
     fn push_text(&mut self, raw: &str) {
-        let decoded = decode_entities(raw);
-        let combined: String = decoded
-            .chars()
-            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-            .collect();
-        let trimmed = combined.trim_start_matches(|c: char| c.is_whitespace());
+        let mut text = decode_entities_impl(raw, true);
+        let started_with_space = text.starts_with(' ');
+        let trim_start = text.len() - text.trim_start_matches(|c: char| c.is_whitespace()).len();
         // Collapse repeated whitespace from the left boundary only; keep internal.
-        if trimmed.is_empty() && self.cur.runs.is_empty() {
+        if trim_start == text.len() && self.cur.runs.is_empty() {
             return;
         }
-        if trimmed.is_empty() {
+        if trim_start == text.len() {
             // Keep a single space between words across tags.
-            if let Some(last) = self.cur.runs.last_mut() {
+            if let Some(last) = Arc::make_mut(&mut self.cur.runs).last_mut() {
                 if !last.text.ends_with(' ') {
-                    last.text.push(' ');
+                    Arc::make_mut(&mut last.text).push(' ');
                 }
             }
             return;
         }
-        let text = if combined.starts_with(' ') {
-            // Preserve a leading space if there's already text.
-            let with_space = format!(" {}", trimmed);
-            with_space
+        if started_with_space {
+            // Preserve exactly one leading space if there was an ASCII-space
+            // boundary, matching the previous parser semantics.
+            text.replace_range(..trim_start, " ");
         } else {
-            trimmed.to_string()
-        };
+            text.drain(..trim_start);
+        }
         let style = self.current_style();
-        self.cur.runs.push(TextRun { text, style });
+        Arc::make_mut(&mut self.cur.runs).push(TextRun {
+            text: Arc::new(text),
+            style,
+        });
     }
 
     fn flush(&mut self) {
         // Merge trailing spaces.
-        let mut p = std::mem::replace(&mut self.cur, Paragraph::new_body());
+        let mut p = std::mem::take(&mut self.cur);
         p.normalize();
         // Trim overall whitespace at boundaries for clean output.
         trim_paragraph_edges(&mut p);
+        p.normalize();
         if !p.runs.is_empty() || self.pending_block_is_real() {
             // Apply pending block style to the just-finished paragraph.
             if let Some(bs) = self.pending_block.take() {
@@ -622,9 +613,9 @@ impl Parser {
         self.pending_block.is_some()
     }
 
-    fn feed(&mut self, tok: Token) {
+    fn feed(&mut self, tok: Token<'_>) {
         match tok {
-            Token::Text(t) => self.push_text(&t),
+            Token::Text(t) => self.push_text(t),
             Token::Comment | Token::Doctype => {}
             Token::OpenTag {
                 name,
@@ -808,6 +799,7 @@ impl Parser {
         }
         let mut d = Document::new();
         d.paragraphs = self.paragraphs;
+        d.rebuild_metrics();
         d.set_clean();
         d
     }
@@ -815,15 +807,15 @@ impl Parser {
 
 fn trim_paragraph_edges(p: &mut Paragraph) {
     // Trim leading whitespace from the first run, trailing from the last.
-    if let Some(first) = p.runs.first_mut() {
+    if let Some(first) = Arc::make_mut(&mut p.runs).first_mut() {
         let trimmed: String = first.text.trim_start().to_string();
-        first.text = trimmed;
+        first.text = Arc::new(trimmed);
     }
-    if let Some(last) = p.runs.last_mut() {
+    if let Some(last) = Arc::make_mut(&mut p.runs).last_mut() {
         let trimmed: String = last.text.trim_end().to_string();
-        last.text = trimmed;
+        last.text = Arc::new(trimmed);
     }
-    p.runs.retain(|r| !r.text.is_empty());
+    Arc::make_mut(&mut p.runs).retain(|r| !r.text.is_empty());
 }
 
 fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -953,9 +945,19 @@ fn apply_style_attr(s: &mut TextStyle, attrs: &[(String, String)]) {
         }
         if let Some(v) = extract_css(style, "font-family") {
             let lv = v.trim().to_lowercase();
-            if lv.contains("mono") || lv.contains("consol") || lv.contains("courier") {
-                s.family = FontFamily::Monospace;
-            }
+            s.family = if lv.contains("mono") || lv.contains("consol") || lv.contains("courier") {
+                FontFamily::Monospace
+            } else if lv.contains("simsun") || lv.contains("宋体") {
+                FontFamily::Name("SimSun".into())
+            } else if lv.contains("yahei") || lv.contains("雅黑") {
+                FontFamily::Name("YaHei".into())
+            } else if lv.contains("simhei") || lv.contains("黑体") {
+                FontFamily::Name("SimHei".into())
+            } else if lv.contains("segoe") {
+                FontFamily::Proportional
+            } else {
+                s.family.clone()
+            };
         }
     }
 }
@@ -1039,15 +1041,26 @@ fn html_font_size_to_pt(html_size: f32) -> f32 {
 }
 
 fn decode_entities(s: &str) -> String {
+    decode_entities_impl(s, false)
+}
+
+fn decode_entities_impl(s: &str, normalize_newlines: bool) -> String {
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'&' {
-            if let Some(semi) = find_byte(bytes, i, b';') {
+            // Named/numeric entities are short. Bounding the search avoids a
+            // quadratic scan on malformed text containing many bare '&'s.
+            let search_end = (i + 34).min(bytes.len());
+            if let Some(semi) = find_byte(&bytes[..search_end], i + 1, b';') {
                 let ent = std::str::from_utf8(&bytes[i + 1..semi]).unwrap_or("");
                 if let Some(c) = entity_to_char(ent) {
-                    out.push(c);
+                    out.push(if normalize_newlines && matches!(c, '\n' | '\r') {
+                        ' '
+                    } else {
+                        c
+                    });
                     i = semi + 1;
                     continue;
                 }
@@ -1055,7 +1068,11 @@ fn decode_entities(s: &str) -> String {
         }
         // Safe UTF-8 boundary push.
         let ch = s[i..].chars().next().unwrap_or('\u{FFFD}');
-        out.push(ch);
+        out.push(if normalize_newlines && matches!(ch, '\n' | '\r') {
+            ' '
+        } else {
+            ch
+        });
         i += ch.len_utf8();
     }
     out
@@ -1183,6 +1200,31 @@ fn entity_to_char(ent: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "manual performance benchmark"]
+    fn benchmark_large_html_round_trip() {
+        let mut source = String::with_capacity(800_000);
+        for _ in 0..10_000 {
+            source.push_str("The quick brown fox & jumps < over > 中文😀\n");
+        }
+        source.pop();
+        let document = Document::from_plain_text(&source);
+
+        let export_started = std::time::Instant::now();
+        let exported = export_html(&document);
+        let export_elapsed = export_started.elapsed();
+        let import_started = std::time::Instant::now();
+        let imported = import_html(&exported);
+        let import_elapsed = import_started.elapsed();
+        eprintln!(
+            "HTML round-trip: {} bytes, export {:?}, import {:?}",
+            exported.len(),
+            export_elapsed,
+            import_elapsed
+        );
+        assert_eq!(imported.to_plain_text(), document.to_plain_text());
+    }
     use crate::doc::{Align, Caret, Paragraph, ParagraphKind, Selection};
 
     /// Helper: build a body paragraph with one run.
@@ -1304,6 +1346,28 @@ mod tests {
         );
         let html = export_html(&d);
         assert!(html.contains("color:#FF00AB"));
+    }
+
+    #[test]
+    fn named_font_families_round_trip() {
+        for (name, css) in [
+            ("SimSun", "font-family:'SimSun','宋体',serif"),
+            ("SimHei", "font-family:'SimHei','黑体',sans-serif"),
+            ("YaHei", "font-family:'Microsoft YaHei','微软雅黑',sans-serif"),
+        ] {
+            let mut d = one("中英混排");
+            d.apply_style(
+                Selection {
+                    anchor: Caret { para: 0, offset: 0 },
+                    caret: Caret { para: 0, offset: 5 },
+                },
+                |s| s.family = FontFamily::Name(name.into()),
+            );
+            let html = export_html(&d);
+            assert!(html.contains(css), "{name} export missing {css} in:\n{html}");
+            let d2 = import_html(&html);
+            assert_eq!(d2.paragraphs[0].runs[0].style.family, FontFamily::Name(name.into()));
+        }
     }
 
     // ---- round trip: text content preservation ----

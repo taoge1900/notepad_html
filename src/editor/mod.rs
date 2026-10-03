@@ -12,7 +12,7 @@
 mod paint;
 mod view;
 
-pub use paint::install_fonts;
+pub use paint::{font_choices, install_fonts};
 pub use view::{EditorTheme, ViewState};
 
 use crate::doc::{Align, Caret, Document, ParagraphKind, Selection, TextStyle};
@@ -156,7 +156,7 @@ impl Editor {
     fn style_at(&self, at: Caret) -> Option<TextStyle> {
         let p = self.doc.paragraphs.get(at.para)?;
         let mut pos = 0usize;
-        for r in &p.runs {
+        for r in p.runs.iter() {
             let len = r.text.chars().count();
             if pos + len >= at.offset && at.offset > 0 {
                 return Some(r.style.clone());
@@ -337,7 +337,7 @@ impl Editor {
             }
 
             let mut run_start = 0usize;
-            for run in &paragraph.runs {
+            for run in paragraph.runs.iter() {
                 let run_end = run_start + run.text.chars().count();
                 if run_start < range_end && range_start < run_end {
                     saw_text = true;
